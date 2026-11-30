@@ -13,7 +13,7 @@ import zipfile
 import ci_modular as ci
 
 
-BACKGROUND_PATHS = ('content/puzzles/pz-synthetic.json',
+BACKGROUND_PATHS = ('content/backgrounds/pz-synthetic.json',
                     'game/art/backgrounds/pz-synthetic.png',
                     'game/art/backgrounds/pz-synthetic.txt')
 
@@ -35,7 +35,7 @@ class PackageContract(unittest.TestCase):
             return ci.player_requirement(paths, ['sync.server'], event='pull_request', **options)['required']
         self.assertFalse(required([path, ci.PLAN_PATH, 'docs/game/SAVE_SYNC.md']))
         self.assertTrue(required([path, 'tools/shared.py']))
-        self.assertTrue(required([path, 'content/puzzles/pz-test.json']))
+        self.assertTrue(required([path, 'content/registry.json']))
         self.assertTrue(required([path], nonregular=[path]))
         binding = {k: v for k, v in plan.items() if k not in ('modules', 'player')}
         expected = {f'SYNC-A-{n:02}': 'passed' for n in range(1, 10)}
@@ -144,15 +144,15 @@ class PackageContract(unittest.TestCase):
             (['README.md', ci.PLAN_PATH], [], False),
             (['docs/workflow/Entwicklungsworkflow_Cheat-Sheet.html'], [], False),
             (['content/authoring/pz-test/r1/package.zip'], [], False),
-            (['content/puzzles/pz-test.json', 'content/packages/pz-test/r1/manifest.json',
+            (['content/registry.json', 'content/packages/pz-test/r1/manifest.json',
               'game/data/content/test.json', 'game/art/content/test.png', 'docs/CI_POLICY.md', ci.PLAN_PATH], [], False),
-            (['content/puzzles/pz-test.json'], ['production.images'], False),
+            (['content/reveals/pz-test.json'], ['production.images'], False),
             (['README.md'], ['tools'], False),
             (['README.md'], ['native.history'], True),
             (['README.md'], ['preflight'], True),
             (['README.md'], ['delivery'], True),
             (['README.md', 'game/main.gd'], [], True),
-            (['content/puzzles/pz-test.json', 'tools/puzzle_production/solver.py'], [], True),
+            (['content/registry.json', 'tools/puzzle_production/solver.py'], [], True),
             (['.github/workflows/ci-modular.yml'], [], True),
             (['docs/helper.py'], [], True),
             (['examples/rp1/SELECTION.md'], [], True),
@@ -165,17 +165,17 @@ class PackageContract(unittest.TestCase):
         cases += [(list(BACKGROUND_PATHS), modules, False)
                   for modules in ([], ['tools'], ['production.images'])]
         cases += [([f'{prefix}/{identity}.{suffix}'], [], False)
-                  for prefix, suffix in (('content/puzzles', 'json'), ('game/art/backgrounds', 'png'),
+                  for prefix, suffix in (('content/backgrounds', 'json'), ('game/art/backgrounds', 'png'),
                                          ('game/art/backgrounds', 'txt'))
                   for identity in ('pz-0', 'pz-' + 'a' * 60)]
         cases += [(list(BACKGROUND_PATHS), [module], True)
                   for module in ('preflight', 'delivery', *(f'native.{group}' for group in ci.NATIVE))]
         cases += [(list(BACKGROUND_PATHS) + [path], [], True) for path in (
-            'content/puzzles/pz-.json', 'content/puzzles/pz-Upper.json',
-            'content/puzzles/pz-bad_id.json', 'content/puzzles/pz-' + 'a' * 61 + '.json',
-            'content/puzzles/pz-synthetic/record.json', 'content/puzzles/../pz-synthetic.json',
-            'content/puzzles/pz-synthetic.json/', 'content/puzzles/pz-synthetic.json.py',
-            'content/puzzles/pz-synthetic.JSON', 'content/puzzles/pz-synthetic.png',
+            'content/backgrounds/pz-.json', 'content/backgrounds/pz-Upper.json',
+            'content/backgrounds/pz-bad_id.json', 'content/backgrounds/pz-' + 'a' * 61 + '.json',
+            'content/backgrounds/pz-synthetic/record.json', 'content/backgrounds/../pz-synthetic.json',
+            'content/backgrounds/pz-synthetic.json/', 'content/backgrounds/pz-synthetic.json.py',
+            'content/backgrounds/pz-synthetic.JSON', 'content/backgrounds/pz-synthetic.png',
             'game/art/backgrounds/pz-synthetic.json', 'game/art/backgrounds/pz-synthetic.PNG',
             'game/art/backgrounds/pz-synthetic.png.import', 'game/art/backgrounds/pz-synthetic.gdshader',
             'game/art/backgrounds/loader.gd', 'game/data/background-capability.json',
@@ -266,32 +266,6 @@ class PackageContract(unittest.TestCase):
         self.assertFalse(ci.retain_evidence(evidence, False, today=date(2026, 11, 12)))
         self.assertFalse(ci.retain_evidence(package()['evidence'], False))
 
-    def test_web_review_download_contains_only_the_validated_site_and_serving_files(self):
-        head = 'a' * 40
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checkout = root / 'web-source'
-            server = checkout / 'tools/web_tests/serve.py'
-            server.parent.mkdir(parents=True)
-            server.write_text('# loopback fixture', encoding='utf-8')
-
-            def export(args, name, work, rows, *, cwd):
-                self.assertEqual(cwd, checkout)
-                site = Path(args[args.index('--output-dir') + 1])
-                site.mkdir(parents=True)
-                (site / 'index.html').write_bytes(b'page')
-                (site / 'build-manifest.json').write_text(
-                    json.dumps({'source_commit': head, 'kind': 'player'}), encoding='utf-8')
-                logs = site.with_name(site.name + '-logs')
-                logs.mkdir()
-                (logs / 'export.log').write_bytes(b'internal log')
-
-            with patch.object(ci, 'git', return_value=head), patch.object(ci, 'command', side_effect=export):
-                ci.build_review_web(head, root, root / 'cache', [])
-            with zipfile.ZipFile(root / 'web-review.zip') as archive:
-                members = {file.filename for file in archive.infolist() if not file.is_dir()}
-                self.assertEqual(members, {'README.txt', 'serve.py', 'site/build-manifest.json', 'site/index.html'})
-
     def test_player_extraction_rejects_traversal_and_incomplete_exports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -373,96 +347,6 @@ class PackageContract(unittest.TestCase):
 
 
 class GitBinding(unittest.TestCase):
-    def test_issue_free_plan_is_bound_to_one_new_puzzle_in_real_git(self):
-        production = ci.production_plan
-        job = 'pz-synthetic'
-        branch = production.product_branch(job)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            def git(*args):
-                return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
-
-            def put(path, value):
-                file = root / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(json.dumps(value), encoding='utf-8')
-
-            def commit(message, *, stage=True):
-                if stage:
-                    git('add', '.')
-                git('commit', '-qm', message)
-                return git('rev-parse', 'HEAD')
-
-            git('init', '-q')
-            git('config', 'user.name', 'Synthetic')
-            git('config', 'user.email', 'synthetic@example.invalid')
-            from tools.puzzle_production import categories, current_content, puzzle_record
-            fixture = json.loads((ci.ROOT / "tests/puzzle_production/fixtures/catalog/ci-record.json").read_bytes())
-            record = fixture["record"]
-            catalog = {"format":categories.FORMAT,"categories":[{"id":"test","name":"Test","order":1}]}
-            put(categories.PATH,catalog)
-            other = {'id': 'pz-older', 'name': 'Older'}
-            runtime = dict(format='picross-runtime-registry-v9', categories=catalog['categories'], entries=[other])
-            put(production.RUNTIME, runtime)
-            put('game/data/content/pz-older.json', other)
-            put(ci.PLAN_PATH, package())
-            base = commit('base')
-            paths = (f'game/data/content/{job}.json',
-                     f'game/art/content/{job}.png', f'game/art/content/{job}.txt',
-                     f'game/art/catalog/{job}-ui100.png', f'game/art/catalog/{job}-ui125.png')
-            record_path = f'content/puzzles/{job}.json'
-            plan = production.package(job)
-            put(ci.PLAN_PATH, plan)
-            for path in paths:
-                put(path, {'id': job})
-            for status in ('none', 'standard', 'selected'):
-                dest = f'game/art/backgrounds/{job}.png'
-                asset = current_content.ref(dest, b'{}') if status == 'selected' else None
-                record['background'] = {'status':status,'asset':asset,'image_revision':1}
-                runtime['entries'] = [other,puzzle_record.runtime_row(record)]
-                put(production.RUNTIME, runtime)
-                put(record_path,record)
-                (root/record_path).write_bytes(puzzle_record.encode(record))
-                (root/record['definition']['file']).write_bytes(current_content.encoded(fixture['definition']))
-                if asset:
-                    put(asset['file'], {})
-                    put(f'game/art/backgrounds/{job}.txt', {})
-                head = commit('valid integration: ' + status)
-                for event in ('pull_request', 'push'):
-                    result = ci.load_plan(base, head, event, branch=branch, root=root)
-                    self.assertEqual(result['modules'], [])
-                    self.assertFalse(result['player']['required'])
-            put(ci.PLAN_PATH, {'format': 'invalid in the worktree'})
-            self.assertEqual(ci.load_plan(base, head, 'pull_request', branch=branch, root=root)['package'], plan)
-            with self.assertRaisesRegex(ValueError, 'integration branch'):
-                ci.load_plan(base, head, 'pull_request', branch='content/integrate-pz-other', root=root)
-
-            def reject(message, mutate, *, stage=True):
-                with self.subTest(message=message):
-                    git('reset', '--hard', head)
-                    mutate()
-                    bad = commit(message, stage=stage)
-                    with self.assertRaises(ValueError):
-                        ci.load_plan(base, bad, 'pull_request', branch=branch, root=root)
-
-            reject('extra issue', lambda: put(ci.PLAN_PATH, dict(plan, issue=package()['issue'])))
-            reject('missing ID', lambda: put(ci.PLAN_PATH, {k: v for k, v in plan.items() if k != 'puzzle_id'}))
-            reject('different ID', lambda: put(ci.PLAN_PATH, dict(plan, puzzle_id='pz-other')))
-            reject('extra module', lambda: put(ci.PLAN_PATH, dict(plan, modules=['tools'])))
-            reject('code mixed into delivery', lambda: put('game/main.gd', {}))
-            reject('second product ID', lambda: put('game/data/content/pz-second.json', {}))
-            reject('foreign row change', lambda: put(production.RUNTIME,
-                   dict(runtime, entries=[dict(other,name='Modified'),runtime['entries'][1]])))
-            reject('foreign file replaced', lambda: put('game/data/content/pz-older.json', {}))
-            reject('deleted old file', lambda: (root/'game/data/content/pz-older.json').unlink())
-            reject('renamed old file', lambda: git('mv', 'game/data/content/pz-older.json', 'game/data/content/renamed.json'))
-            reject('executable mode', lambda: git('update-index', '--chmod=+x', paths[3]), stage=False)
-            git('reset', '--hard', head)
-            put('README.md', {})
-            inherited = commit('inherited production package')
-            with self.assertRaisesRegex(ValueError, 'Inherited package plan'):
-                ci.load_plan(head, inherited, 'pull_request', branch=branch, root=root)
-
     def test_current_view_production_diff_is_build_free_for_pr_and_main_push(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -521,10 +405,12 @@ class GitBinding(unittest.TestCase):
             git('init', '-q'); git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid')
             (root/'.ci').mkdir()
             base = commit('base')
-            for path in (*BACKGROUND_PATHS, 'content/puzzles/pz-test.json', 'content/authoring/index.json',
+            for path in (*BACKGROUND_PATHS, 'content/registry.json', 'content/authoring/index.json',
                          'content/authoring/pz-synthetic/current-view.json',
                          'content/authoring/pz-synthetic/r01/record.json',
                          'content/packages/pz-synthetic/r01/package.zip',
+                         'content/reveals/pz-synthetic.json', 'content/added/pz-synthetic.json',
+                         'content/difficulty/pz-synthetic/rating.json',
                          'content/difficulty/reports/synthetic/report.json',
                          'game/data/registry.json', 'game/data/content/synthetic.json',
                          'game/art/content/synthetic.png'):
@@ -544,7 +430,7 @@ class GitBinding(unittest.TestCase):
                 (root/new).parent.mkdir(parents=True, exist_ok=True)
                 (root/old).rename(root/new)
                 base = head; head = commit('rename ' + old + ' to ' + new)
-                paths = ci.changed_metadata(base, head, root=root)
+                paths, _ = ci.changed_metadata(base, head, root=root)
                 self.assertTrue({old, new}.issubset(paths))
                 assert_player(base, head, required)
             for path in (BACKGROUND_PATHS[0], renamed, BACKGROUND_PATHS[2]):

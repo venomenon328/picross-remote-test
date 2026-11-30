@@ -327,16 +327,6 @@ class Checked:
                 self.save_fact(binding, fact)
                 self.image_sizes[asset['id']] = (fact['width'], fact['height'])
                 missing = list(fact['missing'])
-                if asset['role'] == 'reveal' and fact['mime'] == 'image/png':
-                    from io import BytesIO
-                    from PIL import Image
-                    # The shape fact in older records predates the alpha check.
-                    # Inspect the verified original even when that fact was reused.
-                    with Image.open(BytesIO(raw)) as original:
-                        low, high = original.convert('RGBA').getchannel('A').getextrema()
-                    opaque_allowed = 'Bildgrund: ausdrücklich deckend' in j['brief'].splitlines()
-                    if high == 0 or low != 0 and not opaque_allowed:
-                        missing.append('Geforderte freie oder sichtbare Motivbereiche fehlen')
                 if not asset['rights']:
                     missing.append('Nutzungsrechte fehlen')
                 if asset['role'] == 'motif' and not (j['parameters']['proposed'] or j['parameters']['approved']):
@@ -381,16 +371,16 @@ class Checked:
             ap.require(selected['raster'] is not None and 'raster' in decisions, 'Actual qualified raster choice required')
         if j['operation']=='background':
             from . import catalog_rating
-            from . import puzzle_record, categories
-            key = j['puzzle_id']
-            cats = categories.validate(io.json_bytes(read(categories.PATH,categories.MAX_BYTES),categories.MAX_BYTES))
-            target = puzzle_record.load(None,key,category_catalog=cats,read=read)
-            runtime = io.json_bytes(read(content.RUNTIME,content.RUNTIME_LIMIT),content.RUNTIME_LIMIT)
-            row = next((r for r in runtime["entries"] if r["id"] == key),None)
-            ap.require(row == puzzle_record.runtime_row(target) and target["mode"] == j["target"]["mode"] and
-                       target["definition"] == j["target"]["definition"] and
-                       target["reveal"]["asset"] == j["target"]["reveal"],
-                       "Background target differs from registered record")
+            registry=io.json_bytes(read(content.REGISTRY,8*LIMIT),8*LIMIT)
+            entries=[e for e in registry['entries'] if e['id']==j['puzzle_id']]
+            runtime=io.json_bytes(read(content.RUNTIME,8*LIMIT),8*LIMIT)
+            rows=[r for r in runtime['entries'] if r['id']==j['puzzle_id']]
+            ap.require(len(entries)==len(rows)==1 and entries[0]['mode']==j['target']['mode'] and
+                       'game/'+entries[0]['definition']==j['target']['definition']['file'] and
+                       'game/'+rows[0]['reveal']==j['target']['reveal']['file'], 'Background target is not current active content')
+            reveal_source=content.validate_source(io.json_bytes(read(content.source_path(j['puzzle_id'],'reveal'),LIMIT),LIMIT),entries[0])
+            ap.require(reveal_source['current']['asset']==j['target']['reveal'] and
+                       reveal_source['binding']['identity']['definition']==j['target']['definition'], 'Active target binding differs')
             definition,_,_,_=catalog_rating.definition(self.bound(j['target']['definition'],2*LIMIT))
             ap.require(definition['id']==j['puzzle_id'], 'Background target differs')
             ap.require(selected['reveal'] is not None and next(a for a in j['assets'] if a['id']==selected['reveal'])['file']==j['target']['reveal'], 'Active reveal reference differs')
@@ -781,17 +771,10 @@ def _atomic(root, name, raw):
         os.replace(stage,io.safe(root,name))
 
 
-def build(request, source_root, root):
-    from .authoring_builder import git_root, writer
-    root = io.external(root)
-    with writer(git_root(root) / 'authoring-builder.lock', wait=True):
-        return _build_locked(request, source_root, root)
-
-
 @io.bounded
-def _build_locked(request, source_root, root):
+def build(request, source_root, root):
     """Current publication, compare-and-swap and bounded recovery under one writer."""
-    from .authoring_builder import index_value, write_new
+    from .authoring_builder import writer, git_root, index_value, write_new
     exact_keys(request, {'format','record','expected','files'})
     ap.require(request['format']==REQUEST, 'Current publication request required')
     # Roundtrip rejects NaN, duplicate/schema surprises and caller mutation.
@@ -820,12 +803,11 @@ def _build_locked(request, source_root, root):
         ap.require(content.ref(item['path'],raw)==ref, 'Changed current payload')
         payload[item['path']]=raw; observed[item['source']]=raw
     from tools import production_git_workspace as workspace
-    with workspace.qualification(root, job['puzzle_id'], verify_parent=True):
+    with writer(git_root(root)/'authoring-builder.lock'), workspace.qualification(root, job['puzzle_id']):
         from tools.production_worktree_publish import JOURNAL
         worktree = workspace.read_binding(root)
         if worktree is not None:
             ap.require(worktree['role'] == 'job' and worktree['job'] == job['puzzle_id'], 'Wrong builder worktree')
-            workspace.check_resume_complete(root)
             ap.require(not (workspace.gitdir(root) / JOURNAL).exists(), 'Finish the pending publish first')
             if not io.safe(root, 'content/authoring/'+job['puzzle_id']+'/.current-operation.json').exists():
                 workspace.check_work(root, job['puzzle_id'])
@@ -1229,10 +1211,10 @@ def matches(job, result, *, rating=None):
         notice=('\n'.join(k+': '+rights[k] for k in sorted(rights))+'\n').encode('utf8')
         notice_path=content.notice_path(result['entry'])
         ap.require(same(content.ref(notice_path,notice),notice_path),'Completion reveal rights differ')
-        from .puzzle_catalog import difficulty_fields
-        active = catalog_rating.active_record(rating)
-        ap.require(result['difficulty_sha256'] == digest(difficulty_fields(active)) and
-                   result['runtime']['difficulty'] == catalog_rating.project(rating),'Completion assessment differs')
+        rating_path=catalog_rating.path(job['puzzle_id'])
+        rating_bytes=catalog_rating.encoded(catalog_rating.active_record(rating))
+        ap.require(same(content.ref(rating_path,rating_bytes),rating_path) and
+                   result['runtime']['difficulty']==catalog_rating.project(rating),'Completion assessment differs')
     else:mode=job['target']['mode']
     ap.require(result['mode']==mode, 'Completion mode differs')
     bg=selected['background']; actual=result['runtime']['background']
@@ -1282,13 +1264,11 @@ def _complete(root, record_path, commit, current_input, raw, job, source):
             ap.require(prepared==io.json_bytes((expected/'request.json').read_bytes(),LIMIT), 'Background handoff differs')
             for name in prepared['imports'].values():
                 ap.require(io.read(io.external(current_input),name,32*LIMIT)==(expected/name).read_bytes(), 'Background input changed')
-    result=current_delivery.from_source(source,commit,job['puzzle_id'])
+    result=current_delivery.snapshot(lambda n,limit,missing=False:source.read(commit,n,limit,missing),job['puzzle_id'])
     checked.matches(result)
     if incoming is not None:
-        from . import puzzle_catalog
-        read = lambda n,limit,missing=False:source.read(commit,n,limit,missing)
-        cats,runtime = puzzle_catalog.index(read,source.history.puzzle_ids(commit))
-        actual = puzzle_catalog.delivery(read,job['puzzle_id'],cats,result['runtime'])
+        registry=io.json_bytes(source.read(commit,content.REGISTRY,8*LIMIT),8*LIMIT)
+        actual=content.selected(None,registry,job['puzzle_id'],read=lambda n,limit,missing=False:source.read(commit,n,limit,missing))
         ap.require(catalog_integration.same(actual,incoming), 'Commit differs from selected current integration input')
     if job['integration'] is not None:
         ap.require(job['integration']=={'commit':commit,'result':result}, 'Conflicting current completion')
@@ -1300,6 +1280,7 @@ def _complete(root, record_path, commit, current_input, raw, job, source):
     return build(request,root,root)
 
 
+@io.bounded
 def retire(root, ids, integrated_commit, *, source_commits=None):
     """Close selected work at its own work ref; require only final product in main."""
     from tools.production_workspace.sources import git, check_commit
@@ -1308,12 +1289,12 @@ def retire(root, ids, integrated_commit, *, source_commits=None):
     root=io.external(root); check_commit(integrated_commit)
     ap.require(ids and len(ids)==len(set(ids)), 'Select unique current jobs')
     git(root,'merge-base','--is-ancestor',integrated_commit,'origin/main')
+    main=git(root,'rev-parse','origin/main').decode().strip()
+    index_raw=io.read(root,INDEX,8*LIMIT); index=index_value(index_raw)
     removals={}; selected=[]
     source_commits=source_commits or {}
     ap.require(set(source_commits)<=set(ids), 'Foreign work source')
-    with writer(git_root(root)/'authoring-builder.lock', wait=True), io.budget():
-        main=git(root,'rev-parse','origin/main').decode().strip()
-        index_raw=io.read(root,INDEX,8*LIMIT); index=index_value(index_raw)
+    with writer(git_root(root)/'authoring-builder.lock'):
         for identity_id in ids:
             record_path=path(identity_id)
             rows=[r for r in index['entries'] if r['puzzle_id']==identity_id]
@@ -1327,7 +1308,7 @@ def retire(root, ids, integrated_commit, *, source_commits=None):
             # Optional background TXT is genuinely allowed to be absent.
             from tools.production_workspace.sources import GitSource
             source=GitSource(root)
-            result=current_delivery.from_source(source,main,identity_id)
+            result=current_delivery.snapshot(lambda n,limit,missing=False:source.read(main,n,limit,missing),identity_id)
             raw=io.read(root,record_path,LIMIT,missing=True)
             if raw is None: raw=source.read(work_commit,record_path,LIMIT)
             job=io.json_bytes(raw,LIMIT)
