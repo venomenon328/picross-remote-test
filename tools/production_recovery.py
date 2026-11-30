@@ -88,7 +88,11 @@ def inspect(root, req, auth):
                 'Published product already uses this basis; continue the existing request')
     require(head == product or merged and head is None, 'Product ref changed outside recovery')
     if pr:
-        reader.associated(req, pr, product, marker, merged=merged, repository_id=reader.REPOSITORIES[pw.REPO])
+        repository_id = reader.REPOSITORIES[pw.REPO]
+        if merged:
+            reader.associated(req, pr, product, marker, merged=True, repository_id=repository_id)
+        else:
+            reader.recovery_pr_slot(req, pr, product, marker, repository_id)
         require(options['pr'] == pr['number'] or replay and options['pr'] is None, 'Different expected PR slot')
     else:
         require(options['pr'] is None, 'Bound PR is missing')
@@ -299,8 +303,8 @@ def inspect_locked(root, req, report):
     slot = prs.lookup(req['job'])
     require((slot['number'] if slot else None) == report['pr'], 'Product PR slot changed')
     if slot:
-        reader.associated(req, pw.api('pulls/' + str(slot['number'])), req['input']['product'], report['marker'],
-                          repository_id=reader.REPOSITORIES[pw.REPO])
+        pr = pw.api('pulls/' + str(slot['number']))
+        reader.recovery_pr_slot(req, pr, req['input']['product'], report['marker'], reader.REPOSITORIES[pw.REPO])
     return observed['work_head']
 
 

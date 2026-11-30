@@ -62,7 +62,7 @@ def pr_slot(rows):
     return rows[0] if rows else None
 
 
-def associated(req, pr, head, owner, *, merged=False, draft=False, repository_id=None):
+def product_pr_identity(req, pr, head, owner, repository_id):
     repository = req['repository']
     marks = [line for line in (pr.get('body') or '').splitlines()
              if line.strip().startswith('<!-- picross-production')]
@@ -73,6 +73,17 @@ def associated(req, pr, head, owner, *, merged=False, draft=False, repository_id
             pr['head']['ref'] == product_branch(req['job']) and pr['head']['sha'] == head and
             pr['base']['ref'] == 'main' and marks == [marker(req['job'], owner)],
             'Foreign product PR or changed head')
+
+
+def recovery_pr_slot(req, pr, head, owner, repository_id):
+    # Main is read separately before publishing. Until the PR head is synchronized,
+    # GitHub can still report its previous base SHA for the same open slot.
+    product_pr_identity(req, pr, head, owner, repository_id)
+    require(pr['state'] == 'open', 'Expected the original product PR to remain open')
+
+
+def associated(req, pr, head, owner, *, merged=False, draft=False, repository_id=None):
+    product_pr_identity(req, pr, head, owner, repository_id)
     if merged:
         require(pr['state'] == 'closed' and pr['merged'] is True and pr['merged_at']
                 and SHA.fullmatch(pr.get('merge_commit_sha') or ''), 'Verified merged product PR required')
