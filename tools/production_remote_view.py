@@ -103,6 +103,41 @@ def editor_archive(work, host, metrics):
     return local
 
 
+def stream_excerpt(raw):
+    text = (raw or b'').decode('utf-8', errors='replace').strip()
+    if not text:
+        return '(empty)'
+    edge = 512
+    if len(text) > 2 * edge:
+        return f'{text[:edge]!r} … (truncated) … {text[-edge:]!r}'
+    return repr(text)
+
+
+def invoke_godot(phase, command, context, env):
+    stdout = stderr = None
+    try:
+        result = subprocess.run(command, capture_output=True, env=env, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        reason = f'timed out after {exc.timeout:g}s'
+        stdout, stderr = exc.stdout, exc.stderr
+    except OSError as exc:
+        code = getattr(exc, 'winerror', None) or exc.errno
+        reason = f'could not start ({type(exc).__name__}, OS error {code})'
+    else:
+        stdout, stderr = result.stdout, result.stderr
+        reported_error = any(marker in stream for stream in (stdout, stderr)
+                             for marker in (b'SCRIPT ERROR', b'ERROR:'))
+        if result.returncode == 0 and not reported_error:
+            return
+        reason = f'exit code {result.returncode}'
+        if reported_error:
+            reason += ' with a script/engine error marker'
+
+    # Only the controlled command description and bounded, escaped streams reach the CLI.
+    raise ValueError(f'Inspection renderer {phase} failed ({context}): {reason}. '
+                     f'stdout={stream_excerpt(stdout)}, stderr={stream_excerpt(stderr)}')
+
+
 @contextmanager
 def open_renderer(private, metrics):
     host = platform.system()
@@ -121,12 +156,9 @@ def open_renderer(private, metrics):
         metrics['extract'] = round(monotonic() - start, 6)
         env = engine.isolated_environment(work, host)
         env = {k: v for k, v in env.items() if not k.startswith(('GH_', 'GITHUB_', 'ACTIONS_'))}
-        def invoke(command):
-            result = subprocess.run(command, capture_output=True, env=env, timeout=120)
-            require(result.returncode == 0 and b'SCRIPT ERROR' not in result.stderr and b'ERROR:' not in result.stderr,
-                    'Inspection renderer failed: ' + result.stderr.decode('utf-8', errors='replace')[-1024:])
         start = monotonic()
-        invoke([executable, '--headless', '--path', project, '--import'])
+        invoke_godot('import', [executable, '--headless', '--path', project, '--import'],
+                     'Godot --headless --path <project> --import', env)
         metrics['import'] = round(monotonic() - start, 6)
         metrics['views'] = []
         display = ['xvfb-run', '-a'] if host == 'Linux' else []
@@ -141,8 +173,12 @@ def open_renderer(private, metrics):
                 view = Path(directory)
                 data = view / 'definition.json'
                 data.write_bytes(raw)
-                invoke([*display, executable, '--path', project, '--audio-driver', 'Dummy', '--rendering-method',
-                        'gl_compatibility', '--script', 'res://view.gd', '--', data, view])
+                wrapper = 'xvfb-run -a ' if display else ''
+                invoke_godot('render', [*display, executable, '--path', project, '--audio-driver', 'Dummy',
+                                        '--rendering-method', 'gl_compatibility', '--script', 'res://view.gd',
+                                        '--', data, view],
+                             f'{wrapper}Godot --path <project> --audio-driver Dummy --rendering-method '
+                             'gl_compatibility --script res://view.gd -- <definition> <output>', env)
                 panels = []
                 for pitch in (24, 14):
                     for status in range(3):

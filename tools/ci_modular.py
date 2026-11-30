@@ -17,17 +17,23 @@ import time
 import zipfile
 
 from ci_paths import content_path
+import ci_production_plan as production_plan
 
 ROOT = Path(__file__).resolve().parents[1]
-PLAN_PATH = '.ci/package.json'
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+PLAN_PATH = production_plan.PLAN_PATH
 FORMAT = 'development-ci-plan/v1'
 NATIVE = ('core', 'history', 'catalog', 'completion', 'adapters', 'graphics', 'export')
 PRODUCTION = ('solver', 'images', 'adapter', 'catalog')
 MODULES = ('tools', 'preflight', 'delivery', 'sync.server', *(f'native.{g}' for g in NATIVE),
            *(f'production.{g}' for g in PRODUCTION))
 CORE_PATHS = {Path(__file__).resolve().relative_to(ROOT).as_posix(), 'tools/test_ci_modular.py',
-              '.github/workflows/ci-modular.yml', 'tools/build_main_player.py', 'tools/ci_paths.py'}
+              '.github/workflows/ci-modular.yml', 'tools/build_main_player.py', 'tools/ci_paths.py',
+              'tools/ci_production_plan.py'}
 SOFT_SECONDS = 600
+GRAPHICS_ORIGINALS = PurePosixPath('native/groups/graphics/hs186')
+WEB_REVIEW_FILE = 'web-review.zip'
 
 
 def strict_json(raw):
@@ -136,30 +142,18 @@ def player_requirement(paths, modules, *, event, nonregular=()):
 
 
 def changed_metadata(base, head, *, root):
-    # NUL framing and both sides of a rename prevent a path from hiding changes.
-    raw = git('diff', '--raw', '--no-abbrev', '--no-renames', '-z', base, head, root=root)
-    fields = raw.split('\0') if raw else []
-    if fields and fields[-1] == '':
-        fields.pop()
-    if len(fields) % 2:
-        raise ValueError('Invalid changed-file metadata')
-    paths, nonregular = [], []
-    for metadata, path in zip(fields[::2], fields[1::2]):
-        old_mode, new_mode, *_ = metadata.lstrip(':').split()
-        paths.append(path)
-        if old_mode not in {'000000', '100644'} or new_mode not in {'000000', '100644'}:
-            nonregular.append(path)
-    return paths, nonregular
+    return production_plan.changed_metadata(base, head, root=root)
 
 
-def load_plan(base, head, event, *, modules='', repository='venomenon328/picross', root=ROOT):
+def load_plan(base, head, event, *, modules='', repository='venomenon328/picross', branch=None, root=ROOT):
     for sha in (base, head):
         if not re.fullmatch('[0-9a-f]{40}', sha):
             raise ValueError('A full base/head SHA is required')
     if event not in {'pull_request', 'push', 'workflow_dispatch'}:
         raise ValueError('Unsupported CI event')
     checkout = git('rev-parse', 'HEAD', root=root)
-    changed, nonregular = changed_metadata(base, head, root=root)
+    changed = changed_metadata(base, head, root=root)
+    nonregular = [p for p, modes in changed.items() if set(modes[:2]) - {'000000', '100644'}]
     if event == 'pull_request':
         # Read the PR head, never a working file or an inherited plan on main.
         raw = git('show', f'{head}:{PLAN_PATH}', root=root)
@@ -167,7 +161,16 @@ def load_plan(base, head, event, *, modules='', repository='venomenon328/picross
                                   capture_output=True, text=True)
         if previous.returncode == 0 and raw == previous.stdout.strip():
             raise ValueError('Inherited package plan: update .ci/package.json for this PR')
-        package = validate_package(strict_json(raw), changed, repository=repository)
+        candidate = strict_json(raw)
+        if isinstance(candidate, dict) and candidate.get('format') == production_plan.FORMAT:
+            def read(path, *, old=False, raw=False):
+                sha = base if old else head
+                data = subprocess.check_output(['git', 'show', f'{sha}:{path}'], cwd=root)
+                return data if raw else strict_json(data)
+
+            package = production_plan.validate(candidate, changed, branch, read)
+        else:
+            package = validate_package(candidate, changed, repository=repository)
         selected = selected_modules(package['modules'])
         if modules:
             raise ValueError('PR modules come exclusively from its package plan')
@@ -180,19 +183,10 @@ def load_plan(base, head, event, *, modules='', repository='venomenon328/picross
                    'purpose': 'Explicit module dispatch' if selected else 'Core integration',
                    'evidence': {'mode': 'none', 'purpose': None, 'expires': None}}
         raw = json.dumps(package, sort_keys=True)
-    player = player_requirement(changed, selected, event=event, nonregular=nonregular)
-    if repository == 'venomenon328/picross-remote-test' and not selected and not nonregular and event != 'workflow_dispatch':
-        catalog = {PLAN_PATH, 'content/categories.json', 'game/data/registry.json'}
-        # Introduce the checked fixture profile on its known pre-CAT baseline.
-        if base == '3b661875118d747380532cc8e6423608cd5473ff':
-            catalog.update({'tools/ci_modular.py', 'tools/check_docs.py', 'tools/verify_fixture_catalog.py'})
-        if changed and all(path in catalog or re.fullmatch(r'content/puzzles/pz-[a-z0-9][a-z0-9-]{0,59}\.json', path)
-                           for path in changed):
-            player = {'required': False, 'reason': 'Isolated synthetic record/projection checked by the pinned CAT-CONS reader'}
     return {'format': 'development-ci-run/v1', 'source_head': head, 'base_commit': base,
             'tested_checkout': checkout, 'event': event, 'run_id': os.environ.get('GITHUB_RUN_ID', 'local'),
             'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT', '1'), 'modules': selected,
-            'player': player,
+            'player': player_requirement(changed, selected, event=event, nonregular=nonregular),
             'package': package, 'plan_sha256': hashlib.sha256(raw.encode()).hexdigest()}
 
 
@@ -200,7 +194,9 @@ def original_plan():
     event = os.environ.get('GITHUB_EVENT_NAME', '')
     payload = strict_json(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     repository = text(payload.get('repository', {}).get('full_name'), 'repository identity')
+    branch = None
     if event == 'pull_request':
+        branch = payload['pull_request']['head'].get('ref')
         base, head = payload['pull_request']['base']['sha'], payload['pull_request']['head']['sha']
         modules = ''
     else:
@@ -221,7 +217,7 @@ def original_plan():
         if present.returncode:
             # Multi-commit pushes may put the original before-SHA outside depth=2.
             git('fetch', '--no-tags', '--depth=1', 'origin', base)
-    return load_plan(base, head, event, modules=modules, repository=repository)
+    return load_plan(base, head, event, modules=modules, repository=repository, branch=branch)
 
 
 def summary(message):
@@ -231,11 +227,11 @@ def summary(message):
             stream.write(message + '\n')
 
 
-def command(args, name, work, rows):
+def command(args, name, work, rows, *, cwd=ROOT, env=None):
     started = time.monotonic()
     log = work / (name + '.log')
     with log.open('w', encoding='utf-8') as stream:
-        process = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE,
+        process = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
         try:
             for line in process.stdout:
@@ -301,6 +297,39 @@ def retain_evidence(evidence, success, *, today=None):
     return evidence['mode'] == 'review' or not success
 
 
+def build_review_web(source_head, work, cache, rows):
+    """Export the product head for manual review, independent of the CI test merge."""
+    checkout = work / 'web-source'
+    delivery = work / 'web-download'
+    site = work / 'web-site'
+    git('worktree', 'add', '--detach', str(checkout), source_head)
+    try:
+        if git('rev-parse', 'HEAD', root=checkout) != source_head:
+            raise ValueError('Web review export checkout differs from source head')
+        command([sys.executable, 'tools/build_web_player.py', '--cache-dir', str(cache),
+                 '--output-dir', str(site)], 'web-review', work, rows, cwd=checkout)
+        manifest = strict_json((site / 'build-manifest.json').read_text(encoding='utf-8'))
+        if manifest['source_commit'] != source_head or manifest['kind'] != 'player':
+            raise ValueError('Wrong web review build identity')
+        delivery.mkdir()
+        # The exporter writes its logs next to the site. Stage the validated
+        # site itself in the download along with the local serving instructions.
+        site.rename(delivery / 'site')
+        shutil.copyfile(checkout / 'tools/web_tests/serve.py', delivery / 'serve.py')
+        (delivery / 'README.txt').write_text(
+            'Picross - manueller Web-Pruefbau\n'
+            f'Produkt-Head: {source_head}\n'
+            'ZIP entpacken und im entpackten Ordner ausfuehren:\n'
+            '  python serve.py --build site --port 8765\n'
+            'Im Testbrowser http://127.0.0.1:8765/ aufrufen.\n'
+            'Ein separates Browserprofil fuer die Abnahme verwenden.\n'
+            'Datei-Hashes und Toolchain stehen in site/build-manifest.json.\n',
+            encoding='utf-8', newline='\n')
+        shutil.make_archive(str(work / 'web-review'), 'zip', root_dir=delivery)
+    finally:
+        git('worktree', 'remove', str(checkout))
+
+
 def execution_parts(plan):
     """Partition requested work without changing any module's proof obligations."""
     modules = selected_modules(plan['modules'])
@@ -337,6 +366,9 @@ def execute(plan, output, cache, *, part=None):
     warning.daemon = True
     warning.start()
     package = plan['package']
+    evidence = package['evidence']
+    graphics_review = (evidence.get('files', {}).get('native.graphics', [])
+                       if evidence['mode'] == 'review' and retain_evidence(evidence, True) else [])
     player_required = plan['player']['required']
     attempt = plan['run_attempt']
     os.environ.update(P1_PREFLIGHT_SOURCE_COMMIT=plan['source_head'], P1_BASE_COMMIT=plan['base_commit'],
@@ -363,14 +395,22 @@ def execute(plan, output, cache, *, part=None):
                     command([sys.executable, 'tools/p1_preflight.py', '--cache-dir', str(cache),
                              '--output-dir', str(work / 'preflight')], 'preflight', work, rows)
                 if binding['native_groups']:
+                    hs_originals = [path.name for name in graphics_review
+                                    if (path := PurePosixPath(name)).parent == GRAPHICS_ORIGINALS
+                                    and path.suffix == '.png']
+                    native_options = {}
+                    if hs_originals:
+                        native_options['env'] = {**os.environ, 'P1_HS_REVIEW_ORIGINALS': json.dumps(hs_originals)}
                     command([sys.executable, 'tools/p1_product.py', '--cache-dir', str(cache),
                              '--output-dir', str(work / 'native'), '--groups', ','.join(binding['native_groups'])],
-                            'native', work, rows)
+                            'native', work, rows, **native_options)
                     from native_results import validate_all
                     validate_all(binding, work / 'native/technical', work / 'native', {'product_attempt': attempt}, attempt)
                     if 'export' in binding['native_groups']:
                         extract_player(work / 'native/picross-p1-windows-x86_64.zip', player)
                         player_ready = True
+                    if 'graphics' in binding['native_groups'] and WEB_REVIEW_FILE in graphics_review:
+                        build_review_web(plan['source_head'], work, cache, rows)
                 if binding['production_groups']:
                     command([sys.executable, 'tools/production_ci.py', '--groups', ','.join(binding['production_groups']),
                              '--output-dir', str(work / 'production')], 'production', work, rows)
@@ -403,6 +443,13 @@ def execute(plan, output, cache, *, part=None):
                             source = work / name
                             if source.resolve() != source.absolute() or not source.is_file():
                                 raise ValueError('Selected review original missing or indirect: ' + name)
+                            if evidence['mode'] == 'review':
+                                with source.open('rb') as stream:
+                                    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                                print('REVIEW ORIGINAL ' + json.dumps({
+                                    'source_head': plan['source_head'], 'expires': evidence['expires'],
+                                    'file': name, 'bytes': source.stat().st_size, 'sha256': digest,
+                                }), flush=True)
                             copy_file(source, diagnostics / item / name)
     except Exception as exc:
         success, error = False, str(exc)

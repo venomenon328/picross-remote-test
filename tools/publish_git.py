@@ -10,15 +10,34 @@ import subprocess
 from pathlib import Path
 
 try:
+    from .puzzle_production import writer_wait
     from .ci_growth import forbidden, SHA
     from .work_refs import CLEAN_MAIN, REPOSITORY
 except ImportError:
+    from puzzle_production import writer_wait
     from ci_growth import forbidden, SHA
     from work_refs import CLEAN_MAIN, REPOSITORY
 
 GITHUB_REMOTE = 'https://github.com/' + REPOSITORY + '.git'
 REMOTE = GITHUB_REMOTE
 _remote_token = ContextVar('git_remote_token', default=None)
+
+
+class RefConflict(ValueError):
+    """The expected ref generation lost a compare-and-swap race."""
+
+
+class RefAccessDenied(ValueError):
+    """Git rejected the authenticated operation."""
+
+
+class PushUnconfirmed(ValueError):
+    """The Git push may have reached the remote."""
+
+
+def rejected_generation(error):
+    return (b'stale info' in error or b'cannot lock ref' in error and
+            (b'reference already exists' in error or b'but expected' in error))
 
 
 @contextmanager
@@ -33,8 +52,9 @@ def use_remote_token(token):
 def check_push_url(command, env):
     try:
         values = subprocess.run([*command, 'config', '-z', '--get-regexp', r'^url\..*\.pushinsteadof$'],
-                                env=env, capture_output=True, timeout=15)
+                                env=env, capture_output=True, timeout=writer_wait.io_timeout(15))
     except (OSError, subprocess.SubprocessError):
+        writer_wait.io_timeout()
         raise ValueError('Git push destination could not be verified; inspect the Git configuration') from None
     if values.returncode not in (0, 1):
         raise ValueError('Git push destination could not be verified; inspect the Git configuration')
@@ -47,7 +67,16 @@ def git(root, *args, data=None):
     command = ['git', '--no-replace-objects', '--no-lazy-fetch', '-C', str(root)]
     token = _remote_token.get()
     if not token or REMOTE not in args:
-        return subprocess.check_output([*command, *args], input=data)
+        try:
+            return subprocess.check_output([*command, *args], input=data, timeout=writer_wait.io_timeout(),
+                                           stderr=subprocess.PIPE if 'push' in args else None)
+        except subprocess.TimeoutExpired:
+            writer_wait.io_timeout()
+            raise
+        except subprocess.CalledProcessError as exc:
+            if 'push' in args and rejected_generation(exc.stderr.lower()):
+                raise RefConflict('Git push: expected ref generation changed') from None
+            raise
     # Resolve rewrites without giving Git any publisher credential. The fixed
     # URL is the only destination allowed to receive it.
     env = {k: v for k, v in os.environ.items()
@@ -56,8 +85,9 @@ def git(root, *args, data=None):
         check_push_url(command, env)
     try:
         target = subprocess.check_output([*command, 'ls-remote', '--get-url', REMOTE],
-                                         env=env, stderr=subprocess.PIPE, timeout=15).decode().strip()
+                                         env=env, stderr=subprocess.PIPE, timeout=writer_wait.io_timeout(15)).decode().strip()
     except (OSError, subprocess.SubprocessError, UnicodeError):
+        writer_wait.io_timeout()
         raise ValueError('Git destination could not be verified; inspect the Git configuration') from None
     if target != REMOTE:
         raise ValueError('Git destination differs from the configured publisher repository; inspect URL rewrites')
@@ -73,24 +103,33 @@ def git(root, *args, data=None):
         env[f'GIT_CONFIG_KEY_{idx}'] = key
         env[f'GIT_CONFIG_VALUE_{idx}'] = value
     try:
-        return subprocess.check_output([*command, *args], input=data, env=env, stderr=subprocess.PIPE, timeout=180)
+        return subprocess.check_output([*command, *args], input=data, env=env, stderr=subprocess.PIPE, timeout=writer_wait.io_timeout(180))
     except subprocess.CalledProcessError as exc:
         # Git, helpers and remote hooks may return sensitive text. Classify it
         # locally and only report the operation and a fixed recovery message.
         error = (exc.stderr or b'').lower()
         operation = next((word for word in args if word in ('ls-remote', 'fetch', 'push')), 'remote')
         if b'401' in error or b'authentication failed' in error:
-            detail = 'authentication failed; verify the selected GitHub credential'
+            raise RefAccessDenied(f'Git {operation}: authentication failed; verify the selected GitHub credential') from None
         elif any(marker in error for marker in (b'403', b'permission', b'not found', b'denied')):
-            detail = 'access refused; check the concrete Git ref operation in the selected context'
-        elif any(marker in error for marker in (b'stale info', b'rejected', b'non-fast-forward')):
+            raise RefAccessDenied(f'Git {operation}: access refused; check the concrete Git ref operation in the selected context') from None
+        elif operation == 'push' and rejected_generation(error):
+            raise RefConflict('Git push: expected ref generation changed') from None
+        elif any(marker in error for marker in (b'rejected', b'non-fast-forward')):
             detail = 'ref update refused; read back the ref and check its expected generation'
         elif b'429' in error or b'rate limit' in error:
             detail = 'rate limited; wait before retrying after checking the ref'
+        elif operation == 'push':
+            raise PushUnconfirmed('Git push: transport failed; read back the expected ref') from None
         else:
             detail = 'transport failed; check the connection and read back the ref before retrying'
         raise ValueError(f'Git {operation}: {detail}') from None
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        writer_wait.io_timeout()
+        if 'push' in args:
+            raise PushUnconfirmed('Git push: transport timed out; read back the expected ref') from None
+        raise ValueError('Git transport timed out') from None
+    except OSError:
         raise ValueError('Git transport unavailable or timed out; check the connection and read back the ref') from None
 
 
@@ -98,9 +137,13 @@ def check_range(root, head, bases, *, anchor=None):
     anchor = anchor or CLEAN_MAIN
     if git(root, 'rev-parse', '--is-shallow-repository').strip() != b'false':
         raise ValueError('Complete Git history required')
-    partial = subprocess.run(['git', '-C', str(root), 'config', '--get-regexp',
-                              r'^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$'],
-                             capture_output=True)
+    try:
+        partial = subprocess.run(['git', '-C', str(root), 'config', '--get-regexp',
+                                  r'^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$'],
+                                 capture_output=True, timeout=writer_wait.io_timeout())
+    except subprocess.TimeoutExpired:
+        writer_wait.io_timeout()
+        raise
     if partial.returncode != 1:
         raise ValueError('Full object database required for pre-publication verification')
     if not bases or not all(SHA.fullmatch(x) for x in [head, anchor, *bases]):
@@ -153,7 +196,9 @@ def publish(root, branch, head, expected, *, api=False):
         raise ValueError('Expected an owned work branch')
     main = remote_head(root, 'refs/heads/main')
     actual = remote_head(root, ref)
-    if actual != expected or not main:
+    if actual != expected:
+        raise RefConflict('Remote changed; refresh before publishing')
+    if not main:
         raise ValueError('Remote changed; refresh before publishing')
     bases = [main] + ([actual] if actual else [])
     git(root, 'fetch', '--no-tags', '--no-write-fetch-head', '--', REMOTE, *bases)
@@ -197,12 +242,12 @@ def publish(root, branch, head, expected, *, api=False):
             '--force-with-lease=' + ref + ':' + (expected or ''), '--', REMOTE, head + ':' + ref)
         result = head
     if remote_head(root, ref) != result:
-        raise ValueError('Remote publication not confirmed')
+        raise PushUnconfirmed('Remote publication not confirmed')
     print(json.dumps(report))
     return result
 
 
-def publish_completion(root, job, work, expected, product, main):
+def publish_completion(root, job, work, expected, product, main, *, previous_product=None):
     """Both refs become visible together, including after a lost push response."""
     from .puzzle_production.current_authoring import path
     path(job)
@@ -212,16 +257,24 @@ def publish_completion(root, job, work, expected, product, main):
             or git(root, 'show', '-s', '--format=%P', work).decode().strip() != expected
             or git(root, 'show', '-s', '--format=%P', product).decode().strip() != main):
         raise ValueError('Completion requires one bound work commit and one product commit on main')
+    if previous_product is not None and (not SHA.fullmatch(previous_product) or previous_product == product):
+        raise ValueError('Recovery requires a distinct expected product generation')
     check_range(root, work, [main, expected])
     check_range(root, product, [main])
     if (remote_head(root, 'refs/heads/main') != main or remote_head(root, work_ref) != expected
-            or remote_head(root, product_ref) is not None):
+            or remote_head(root, product_ref) != previous_product):
         raise ValueError('Completion refs changed before atomic publication')
-    git(root, 'push', '--atomic', '--no-follow-tags', '--no-verify', '--recurse-submodules=no',
-        '--force-with-lease=' + work_ref + ':' + expected, '--force-with-lease=' + product_ref + ':',
-        '--', REMOTE, work + ':' + work_ref, product + ':' + product_ref)
-    if remote_head(root, work_ref) != work or remote_head(root, product_ref) != product:
-        raise ValueError('Read back both completion refs before retrying')
+    try:
+        git(root, 'push', '--atomic', '--no-follow-tags', '--no-verify', '--recurse-submodules=no',
+            '--force-with-lease=' + work_ref + ':' + expected,
+            '--force-with-lease=' + product_ref + ':' + (previous_product or ''),
+            '--', REMOTE, work + ':' + work_ref, product + ':' + product_ref)
+    except (PushUnconfirmed, subprocess.SubprocessError, ConnectionError, TimeoutError):
+        if (remote_head(root, work_ref), remote_head(root, product_ref)) != (work, product):
+            raise
+        return work
+    if (remote_head(root, work_ref), remote_head(root, product_ref)) != (work, product):
+        raise PushUnconfirmed('Read back both completion refs before retrying')
     return work
 
 

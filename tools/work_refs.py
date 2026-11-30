@@ -1,10 +1,17 @@
 """Closed production and explicitly selected synthetic Git origins."""
 import os
+import sys
 
 TEST_REPO = 'venomenon328/picross-remote-test'
 TEST_ID = 1470169013
-TEST_JOB = 'pz-remote-d-t02'
-FIXTURE = (os.environ.get('PICROSS_PW_REMOTE_TEST') == '1' or
+TEST_JOB = 'pz-remote-t02'
+
+
+def fixture_job(job):
+    return job in (TEST_JOB, 'pz-recovery-t02-a', 'pz-recovery-t02-b')
+
+
+FIXTURE = not getattr(sys, 'frozen', False) and (os.environ.get('PICROSS_PW_REMOTE_TEST') == '1' or
            os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('GITHUB_REPOSITORY') == TEST_REPO and
            os.environ.get('GITHUB_REPOSITORY_ID') == str(TEST_ID))
 REPOSITORY = TEST_REPO if FIXTURE else 'venomenon328/picross'
