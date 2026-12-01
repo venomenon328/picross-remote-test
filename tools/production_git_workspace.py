@@ -18,11 +18,6 @@ from .production_workspace.sources import GitSource, check_commit
 from .work_refs import REPOSITORY as REPO
 OWNER = 'pw-local-owner.json'
 BINDING = 'pw-local-worktree.json'
-RESUME_JOURNAL = 'pw-local-resume.json'
-GIT_PATH_OVERRIDES = frozenset({
-    'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
-    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE',
-})
 NORMS = ('AGENTS.md', *authoring_rulebook.PATHS, 'docs/tools/PW_B_CONTRACT.md',
          'docs/tools/PRODUCTION_GIT_WORKSPACE.md', 'docs/production/ZA1_ADAPTER.md',
          'docs/production/PUZZLE_INTEGRATION.md', 'docs/production/PUZZLE_PRODUCTION.md',
@@ -59,10 +54,7 @@ def store_for(root, repository):
             git(db, 'config', 'core.autocrlf', 'false')
             git(db, 'remote', 'add', 'origin', transport.REMOTE)
             (stage / 'tmp').mkdir()
-            try:
-                publish_directory(stage, base)
-            except FileExistsError:
-                pass  # A concurrent bootstrap won; validate its complete store below.
+            publish_directory(stage, base)
     require(io.read(base, OWNER, 4096) == current.encoded(owner), 'Foreign production workspace')
     db = io.safe(base, 'objects.git')
     require(gitdir(db) == db and git(db, 'rev-parse', '--is-bare-repository') == 'true'
@@ -71,19 +63,15 @@ def store_for(root, repository):
 
 
 def read_binding(root):
-    if io.safe(root, '.git').is_dir():
+    if (root / '.git').is_dir():
         return None  # Managed worktrees always have a gitfile.
     state = gitdir(root)
     raw = io.read(state, BINDING, current.LIMIT, missing=True)
     if raw is None:
         return None
     value = io.json_bytes(raw, current.LIMIT)
-    require(isinstance(value, dict) and set(value) == {'path', 'repository', 'store', 'role', 'job', 'branch', 'patterns'}
-            and value['role'] in ('job', 'tools', 'integration') and isinstance(value['patterns'], list),
-            'Unexpected worktree binding; inspect the owned workspace')
-    store = io.external(value['store'])
     require(value['path'] == str(root) and value['repository'] == REPO
-            and git_root(root) == store and state.parent == store / 'worktrees', 'Worktree ownership differs')
+            and git_root(root) == io.external(value['store']), 'Worktree ownership differs')
     return value
 
 
@@ -139,31 +127,23 @@ def profile(db, commit, job, role):
         for ref in current.references(record):
             if 'asset' not in ref:
                 names.add(ref['file'])
-    from tools.puzzle_production import puzzle_catalog
-    def selected(name, limit, *, missing=False):
-        names.add(name)
-        return source.read(commit,name,limit,missing)
-    cats,runtime = puzzle_catalog.index(selected,source.puzzle_ids(commit))
-    row = next((r for r in runtime['entries'] if r['id']==job),None)
-    if row is not None:
-        puzzle_catalog.delivery(selected,job,cats,row)
+    registry = io.json_bytes(source.read(commit, content.REGISTRY, 8 * current.LIMIT), 8 * current.LIMIT)
+    if any(entry['id'] == job for entry in registry['entries']):
+        def selected(name, limit, *, missing=False):
+            names.add(name)
+            return source.read(commit, name, limit, missing)
+        content.selected(None, registry, job, read=selected)
     return names
 
 
 def changes(root):
-    rows = transport.git(root, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-z', '--no-renames',
+    rows = transport.git(root, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames',
                          '--untracked-files=all', '--ignored=traditional').split(b'\0')
     return [(row[:2], row[3:].decode()) for row in rows if row]
 
 
-def check_resume_complete(root):
-    require(not io.safe(gitdir(root), RESUME_JOURNAL).exists(),
-            'Local resume interrupted; rerun the bound PW-LOCAL entry before editing or publishing')
-
-
 def check_work(root, job, *, resumed=False):
     """Every exceptional local byte belongs to the current draft or its named originals."""
-    check_resume_complete(root)
     name = current.path(job)
     raw = io.read(root, name, current.LIMIT, missing=True)
     refs = {}
@@ -271,44 +251,8 @@ def open_tree(base, db, leaf, commit, job, role, branch=None):
     return path
 
 
-def inbox_job_leaf(base, db, job, parent):
-    # Legacy replacement leaves remain independently owned by this job.
-    from .production_worktree_publish import JOURNAL
-    canonical = io.safe(base, 'job-' + job)
-    prefix = 'inbox-' + job + '.'
-    candidates = []
-    for path in (canonical, *sorted(base.glob(prefix + '*'))):
-        if not path.exists():
-            continue
-        if path != canonical:
-            check_commit(path.name[len(prefix):])
-        path = io.safe(base, path.name)
-        owner = read_binding(path) if io.safe(path, '.git').is_file() else None
-        require(owner and owner['store'] == str(db) and owner['job'] == job and owner['role'] == 'job'
-                and owner['branch'] is None and git(path, 'rev-parse', '--abbrev-ref', 'HEAD') == 'HEAD',
-                'Fremder Import-Arbeitsbaum. Vorhandene Dateien prüfen.')
-        require(not io.safe(gitdir(path), JOURNAL).exists(),
-                'Offene Publikation zuerst im ursprünglichen Empfangsauftrag klären.')
-        head = git(path, 'rev-parse', 'HEAD')
-        if head == parent:
-            return path.name
-        try:
-            git(path, 'merge-base', '--is-ancestor', head, parent)
-        except subprocess.CalledProcessError:
-            continue
-        distance = int(git(path, 'rev-list', '--count', head + '..' + parent))
-        candidates.append((distance, path.name))
-    require(candidates or canonical.exists() or not any(base.glob(prefix + '*')),
-            'No owned Import worktree on the published lineage; preserve the existing worktrees')
-    return min(candidates)[1] if candidates else canonical.name
-
-
-def prepare(root, job, tools_commit, main, expected, *, integration=None, integration_head=None,
-            originals=False, repository=REPO, inbox=False, abandoned=None):
+def prepare(root, job, tools_commit, main, expected, *, integration=None, integration_head=None, originals=False, repository=REPO):
     current.path(job)
-    require(not GIT_PATH_OVERRIDES.intersection(os.environ),
-            'Git workspace overrides are active; clear the Git path overrides and retry')
-    require(not originals or expected, 'Originals require an exact published work commit')
     for oid in (tools_commit, main, expected, integration_head):
         if oid is not None:
             check_commit(oid)
@@ -317,7 +261,7 @@ def prepare(root, job, tools_commit, main, expected, *, integration=None, integr
         require(integration.startswith('content/') and not integration.startswith('content/pw/'),
                 'Expected separate content integration branch')
     base, db = store_for(root, repository)
-    with writer(io.safe(base, 'administration.lock'), wait=True), writer(db / 'authoring-builder.lock', wait=True):
+    with writer(io.safe(base, 'administration.lock')), writer(db / 'authoring-builder.lock'):
         def check_refs():
             require(transport.remote_head(db, 'refs/heads/main') == main and
                     transport.remote_head(db, 'refs/heads/content/pw/' + job) == expected,
@@ -338,66 +282,22 @@ def prepare(root, job, tools_commit, main, expected, *, integration=None, integr
             git(db, 'update-ref', tracking, main, old_main or '0' * 40)
         if integration_head:
             git(db, 'merge-base', '--is-ancestor', main, integration_head)
-        from . import production_worktree_publish as publication, production_worktree_resume as resume
-        leaf = inbox_job_leaf(base, db, job, expected or main) if inbox else 'job-' + job
-        data = io.safe(base, leaf)
-
-        def check_resume_refs():
-            check_refs()
-            require(not io.safe(gitdir(data), 'work-production-catalog-owner').exists(),
-                    'Own catalog operation pending; resume its original publisher')
-
-        if data.exists():
-            owner = read_binding(data)
-            require(owner and owner['store'] == str(db) and owner['role'] == 'job' and owner['job'] == job and
-                    owner['branch'] is None and git(data, 'rev-parse', '--abbrev-ref', 'HEAD') == 'HEAD',
-                    'Foreign worktree or wrong job branch; use the owned detached workspace')
-            state = gitdir(data)
-            if io.safe(state, publication.JOURNAL).exists():
-                require(not inbox, 'Open Inbox publication; retry its original activated order')
-                publication.recover(data, job, expected, main, check_refs)
-            head = git(data, 'rev-parse', 'HEAD')
-            pending = io.safe(state, RESUME_JOURNAL).exists()
-            if expected is not None and (originals or head != expected or pending):
-                try:
-                    resume.resume(data, job, expected, originals=originals, check_refs=check_resume_refs)
-                except resume.UnsecuredWork:
-                    if not (inbox and not pending and head != expected and
-                            abandoned == {'leaf': leaf, 'parent': head}):
-                        raise
-                    # A specifically revoked stale build remains intact.
-                    leaf = 'inbox-' + job + '.' + expected
-                    check_refs()
-                    data = open_tree(base, db, leaf, expected, job, 'job')
-                    if originals:
-                        resume.resume(data, job, expected, originals=True, check_refs=check_resume_refs)
-            else:
-                data = open_tree(base, db, leaf, expected or main, job, 'job')
-        else:
-            data = open_tree(base, db, leaf, expected or main, job, 'job')
-            if originals:
-                resume.resume(data, job, expected, originals=True, check_refs=check_resume_refs)
         toolbox = open_tree(base, db, 'tools-' + tools_commit, tools_commit, job, 'tools')
+        data = open_tree(base, db, 'job-' + job, expected or main, job, 'job')
+        if originals:
+            from .work_publish import hydrate, bound_record
+            from .production_worktree_publish import JOURNAL
+            require(expected and not (gitdir(data) / JOURNAL).exists(), 'Expected published job without pending transaction')
+            with current.qualification.operation():
+                published = GitSource(data).read(expected, current.path(job), current.LIMIT)
+                current.qualification._published(bound_record(published, job))
+                hydrate(data, job, expected)
         result = {'store': str(db), 'tools': str(toolbox), 'tool_commit': tools_commit, 'job': str(data),
                   'data_commit': expected or main, 'main': main, 'temporary': str(io.safe(base, 'tmp'))}
         if integration:
             result['integration'] = str(open_tree(base, db, 'integration-' + job, integration_head or main,
                                                   job, 'integration', integration))
         return result
-
-
-def recovery_target(base, db, job, main):
-    """Open one reusable clean, detached target in the existing PW store."""
-    check_commit(main)
-    leaf = 'recovery-' + job
-    target = io.safe(base, leaf)
-    if target.exists():
-        old = git(target, 'rev-parse', 'HEAD')
-        open_tree(base, db, leaf, old, job, 'integration')
-        git(db, 'merge-base', '--is-ancestor', old, main)
-        if old != main:
-            git(target, 'checkout', '--detach', main)
-    return open_tree(base, db, leaf, main, job, 'integration')
 
 
 def check_product(root, job, commit):

@@ -25,7 +25,6 @@ class SheetLayer extends Node2D:
 					var variant := Atlas.variant(definition.id, int(definition.revision), Vector2i(x,y))
 					draw_texture_rect_region(atlas, Atlas.mapped_box(cell,lod), Atlas.region(lod,variant,23), palette[color_id])
 			return
-		var colored := palette.size() > 1
 		for axis: String in ["row", "column"]:
 			var lines: Array = definition.rows if axis == "row" else definition.columns
 			var along := Vector2.RIGHT if axis == "row" else Vector2.DOWN
@@ -47,8 +46,9 @@ class SheetLayer extends Node2D:
 					var center := start + down * 0.5 * pitch - along * (tokens.size()-j-0.5) * pitch
 					var base := center + Vector2(-font.get_string_size(label,HORIZONTAL_ALIGNMENT_LEFT,-1,fs).x/2,Ink.baseline(fs))
 					var color_id := int(token.color)
-					var color: Color = palette[color_id] if colored and color_id > 0 else Color("343f42")
-					Ink.paint(self, base, label, fs, color, status, "%s/%s/%d/%d" % [definition.id, axis, i, j], colored, 1.0)
+					var color: Color = palette[color_id] if palette.size()>1 and color_id>0 else Color("343f42")
+					var outlined := palette.size()>1 and color_id in [2,4]
+					Ink.paint(self,base,label,fs,color,status,"%s/%s/%d/%d" % [definition.id,axis,i,j],outlined,1.0,font)
 
 func _initialize() -> void:
 	render.call_deferred()
