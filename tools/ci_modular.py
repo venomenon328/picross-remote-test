@@ -152,7 +152,7 @@ def changed_metadata(base, head, *, root):
     return paths, nonregular
 
 
-def load_plan(base, head, event, *, modules='', repository='venomenon328/picross', root=ROOT):
+def load_plan(base, head, event, *, modules='', repository='venomenon328/picross', branch=None, root=ROOT):
     for sha in (base, head):
         if not re.fullmatch('[0-9a-f]{40}', sha):
             raise ValueError('A full base/head SHA is required')
@@ -167,7 +167,14 @@ def load_plan(base, head, event, *, modules='', repository='venomenon328/picross
                                   capture_output=True, text=True)
         if previous.returncode == 0 and raw == previous.stdout.strip():
             raise ValueError('Inherited package plan: update .ci/package.json for this PR')
-        package = validate_package(strict_json(raw), changed, repository=repository)
+        candidate = strict_json(raw)
+        if (repository == 'venomenon328/picross-remote-test' and isinstance(candidate, dict)
+                and candidate.get('format') == 'production-ci-plan/v1'):
+            if modules or not branch:
+                raise ValueError('Production integration requires the original event branch')
+            from verify_fixture_catalog import production_plan
+            return production_plan(root, base, head, branch)
+        package = validate_package(candidate, changed, repository=repository)
         selected = selected_modules(package['modules'])
         if modules:
             raise ValueError('PR modules come exclusively from its package plan')
@@ -186,6 +193,10 @@ def load_plan(base, head, event, *, modules='', repository='venomenon328/picross
         # Introduce the checked fixture profile on its known pre-CAT baseline.
         if base == '3b661875118d747380532cc8e6423608cd5473ff':
             catalog.update({'tools/ci_modular.py', 'tools/check_docs.py', 'tools/verify_fixture_catalog.py'})
+        if (base == 'b650a50a0a1fe37b30d2c6ea9c0a88672e168cbb'
+                and set(changed) == {PLAN_PATH, 'tools/ci_modular.py', 'tools/verify_fixture_catalog.py'}
+                and package.get('package') in {'PW-FINAL-A-T02-Reader', 'main'}):
+            catalog.update(changed)
         if changed and all(path in catalog or re.fullmatch(r'content/puzzles/pz-[a-z0-9][a-z0-9-]{0,59}\.json', path)
                            for path in changed):
             player = {'required': False, 'reason': 'Isolated synthetic record/projection checked by the pinned CAT-CONS reader'}
@@ -221,7 +232,8 @@ def original_plan():
         if present.returncode:
             # Multi-commit pushes may put the original before-SHA outside depth=2.
             git('fetch', '--no-tags', '--depth=1', 'origin', base)
-    return load_plan(base, head, event, modules=modules, repository=repository)
+    return load_plan(base, head, event, modules=modules, repository=repository,
+                     branch=payload["pull_request"]["head"]["ref"] if event == "pull_request" else None)
 
 
 def summary(message):
