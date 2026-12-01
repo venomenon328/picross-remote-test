@@ -1,15 +1,1 @@
-{
-  "core_change": "Route production plans with real branch, base and head to the trusted product reader. Keep the existing fixture catalog gate.",
-  "evidence": {
-    "expires": null,
-    "mode": "none",
-    "purpose": null
-  },
-  "format": "development-ci-plan/v1",
-  "issue": "https://github.com/venomenon328/picross-remote-test/issues/1",
-  "modules": [],
-  "omitted": "This isolated fixture has no player project. The pinned source checks the actual integration diff and catalog originals.",
-  "package": "PW-FINAL-A-T02-Reader",
-  "purpose": "Read synthetic first integration plans with the pinned product CI implementation.",
-  "test_changes": []
-}
+{"core_change":null,"evidence":{"expires":null,"mode":"none","purpose":null},"format":"production-ci-plan/v1","modules":[],"omitted":"Reine Inhaltsintegration. Adapter und registrierte Lieferung im Produktionslauf geprüft.","package":"Integration-pz-final-t02-b","purpose":"Gewählte finale Rätseldaten registrieren.","puzzle_id":"pz-final-t02-b","test_changes":[]}
