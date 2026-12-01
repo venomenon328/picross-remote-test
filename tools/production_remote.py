@@ -14,7 +14,7 @@ from time import monotonic
 from . import work_refs, production_remote_delivery as delivery
 from . import production_git_workspace as ws, production_remote_pr as prs, publish_git as git, work_publish as pw
 from .production_workspace.sources import check_commit
-from .puzzle_production import catalog_io as io, current_authoring as current, github_rest
+from .puzzle_production import catalog_io as io, current_authoring as current, github_rest, writer_wait
 from .puzzle_production.authoring_package import require, sha
 from .puzzle_production.contract import digest, exact_keys, integer
 
@@ -45,13 +45,19 @@ def request(value):
     common = {'format', 'repository', 'job', 'operation', 'expected', 'record_sha256', 'tools', 'main', 'input'}
     require(isinstance(value, dict), 'Expected PW remote request')
     op = value.get('operation')
-    require(op in ('step3', 'step4', 'step5', 'status', 'retire', *delivery.READS), 'Unknown PW operation')
+    if op == 'recover-step5':
+        from .production_remote_reader import recovery_input
+        require(value.get('repository') == pw.REPO and len(current.encoded(value)) <= LIMIT,
+                'Different repository or oversized recovery request')
+        return recovery_input(value)
+    require(op in ('step3', 'step4', 'step5', 'status', 'retire', 'continue', *delivery.READS), 'Unknown PW operation')
     v2 = value.get('format') == delivery.WIRE_V2
     extra = {'product', 'pr'} if op in ('inspect-product', 'status', 'retire') else {'issue'} if op == 'step5' else set()
     if v2 and op in ('step3', 'step4') and 'delivery' in value:
         extra.add('delivery')
     exact_keys(value, common | extra)
-    require((value['format'] == 'pw-remote-v1' or v2 and op in ('inspect', 'step3', 'step4'))
+    require((value['format'] == 'pw-remote-v1' and op != 'continue'
+             or v2 and op in ('inspect', 'step3', 'step4', 'step5', 'continue'))
             and value['repository'] == pw.REPO, 'Different format or repository')
     require(len(current.encoded(value)) <= LIMIT, 'Oversized remote request')
     current.path(value['job'])
@@ -97,8 +103,16 @@ def request(value):
             sha(change['sha256'])
             current.findings.check_summaries(change['review'], current.CRITERIA['background'])
             require(isinstance(change['observations'], list), 'Invalid background observations')
+    elif op == 'continue':
+        exact_keys(data, {'kind', 'trigger', 'worker'})
+        require(data['kind'] in ('publication', 'ci') and
+                (data['trigger'] is None) == (data['worker'] is None), 'Invalid continuation source')
+        if data['worker'] is not None:
+            for key in ('trigger', 'worker'):
+                integer(data[key], 1, 2**53-1, key + ' run')
     elif op == 'step5':
-        integer(value['issue'], 1, 2**53-1, 'product issue')
+        if not v2 or value['issue'] is not None:
+            integer(value['issue'], 1, 2**53-1, 'product issue')
         require(isinstance(data, dict), 'Expected finalization input')
         optional = {'finding_decisions'} & data.keys()
         exact_keys(data, {'background', 'decisions'} | optional)
@@ -147,20 +161,24 @@ def owner(commit, *, parent=None):
     return match[1]
 
 
-def preflight(root, req, auth):
+def preflight(root, req, auth, *, publication_snapshot=None):
     op, job, expected = req['operation'], req['job'], req['expected']
+    if op == 'recover-step5':
+        from .production_recovery import inspect
+        return inspect(root, req, auth)
     if op in delivery.READS:
         from .production_remote_inspect import bound
         bound(root, req)
         return {'request': digest(req), 'work_head': expected, 'main': req['main'], 'operation': op}
     require(git.remote_head(root, 'refs/heads/main') == req['main'], 'Stale main or tool binding')
     operation = 'retire' if op == 'retire' else 'resume' if op == 'status' else 'publish'
-    observed = pw.observe(root, operation, job, expected, pw.REPO, auth)
+    observed = pw.observe(root, operation, job, expected, pw.REPO, auth, result_delivery='delivery' in req,
+                          publication_snapshot=publication_snapshot)
     require(observed['main'] == req['main'], 'Stale main')
     original = pw.remote_record(expected, job)
     require(sha256(original).hexdigest() == req['record_sha256'], 'Pinned record hash differs')
     record = pw.bound_record(original, job)
-    require(not work_refs.FIXTURE or job == work_refs.TEST_JOB and record['test_only'] is True,
+    require(not work_refs.FIXTURE or work_refs.fixture_job(job) and record['test_only'] is True,
             'Expected the bound test-only fixture')
     work = observed['work_head']
     request_id = digest(req)
@@ -184,8 +202,9 @@ def preflight(root, req, auth):
             require(qualification is not None and all(current.qualification.documented(row)
                     for row in qualification['facts'].values()),
                     'Bound candidate qualification missing. Complete the affected production phase first.')
-        issue = pw.api('issues/' + str(req['issue']))
-        require(issue['number'] == req['issue'] and 'pull_request' not in issue, 'Expected production issue')
+        if req['issue'] is not None:
+            issue = pw.api('issues/' + str(req['issue']))
+            require(issue['number'] == req['issue'] and 'pull_request' not in issue, 'Expected production issue')
         existing = prs.lookup(job)
         if work == expected:
             require(product is None and existing is None, 'Occupied product branch or PR')
@@ -198,7 +217,8 @@ def preflight(root, req, auth):
         require(record['state'] == 'registered' and record['integration']['commit'] == req['product']
                 and (product == req['product'] or op == 'retire' and product is None),
                 'Work record and expected product generation differ')
-        pr_owner = owner(req['product'], parent=req['main'] if op == 'status' else None)
+        owner(req['product'], parent=req['main'] if op == 'status' else None)
+        pr_owner = prs.pr_owner(req)
         prs.associated(req, pw.api('pulls/' + str(req['pr'])), req['product'], pr_owner, merged=op == 'retire')
     return {**observed, 'auth_source': os.environ.get('PW_REMOTE_AUTH_KIND') or auth,
             'request': request_id, 'record_sha256': req['record_sha256'], 'tool_commit': req['tools'],
@@ -212,10 +232,12 @@ def preflight(root, req, auth):
 @contextmanager
 def measured(timings, key):
     start = monotonic()
+    prior_wait = timings['wait'] or 0
     try:
         yield
     finally:
-        timings[key] = round((timings[key] or 0) + monotonic() - start, 3)
+        waited = (timings['wait'] or 0) - prior_wait
+        timings[key] = round((timings[key] or 0) + max(0, monotonic() - start - waited), 3)
 
 
 def retire(root, req, auth, token):
@@ -223,22 +245,33 @@ def retire(root, req, auth, token):
     base, db = ws.store_for(root, pw.REPO)
     git.git(db, 'fetch', '--no-tags', '--', git.REMOTE, req['expected'], req['main'])
     pr = pw.api('pulls/' + str(req['pr']))
-    prs.associated(req, pr, req['product'], owner(req['product']), merged=True)
+    prs.associated(req, pr, req['product'], prs.pr_owner(req), merged=True)
     ws.git(db, 'merge-base', '--is-ancestor', pr['merge_commit_sha'], req['main'])
     require(git.remote_head(db, 'refs/heads/main') == req['main'], 'Refresh confirmed main before retirement')
-    data = ws.open_tree(base, db, 'job-' + req['job'], req['expected'], req['job'], 'job')
+    with ws.writer(io.safe(base, 'administration.lock'), wait=True), ws.writer(db / 'authoring-builder.lock', wait=True):
+        require(git.remote_head(db, 'refs/heads/content/pw/' + req['job']) in (req['expected'], None),
+                'Work changed before retirement')
+        data = ws.open_tree(base, db, 'job-' + req['job'], req['expected'], req['job'], 'job')
     return pw.finish(data, req['job'], req['expected'], auth=auth, token=token)
 
 
-def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check_invocation=lambda: None):
+def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check_invocation=lambda: None, checkpoint=None):
     request(req)
+    require(req['operation'] != 'continue', 'Send the continuation to the Actions reader')
     require(not recover_delivery or 'delivery' in req, 'Recovery requires the original v2 request with delivery')
     require(ws.git(TOOLS, 'rev-parse', 'HEAD') == req['tools'] and not ws.changes(TOOLS),
             'Execute from the clean, explicitly pinned trusted tool checkout')
     times = dict.fromkeys(('queue', 'bootstrap', 'fetch_originals', 'computation', 'publication', 'ci', 'wait'))
-    with pw.publisher_auth(auth, token), current.qualification.operation():
+    def check_source():
+        check_invocation()
+        require(ws.git(TOOLS, 'rev-parse', 'HEAD') == req['tools'] and not ws.changes(TOOLS),
+                'Tool checkout changed during acquisition')
+        require(git.remote_head(root, 'refs/heads/main') == req['main'], 'Main changed during acquisition')
+
+    with pw.publisher_auth(auth, token), current.qualification.operation(), writer_wait.observe(check=check_source, timings=times):
         with measured(times, 'fetch_originals'):
-            report = preflight(root, req, auth)
+            snapshot = {} if checkpoint else None
+            report = preflight(root, req, auth, publication_snapshot=snapshot)
         if diagnose:
             return {**report, 'seconds': times}
         require(req['operation'] not in delivery.READS, 'Submit a bound Actions request for binary delivery')
@@ -246,15 +279,21 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
         req_id = report['request']
         result = {'request': req_id, 'repository': pw.REPO, 'job': job, 'operation': op, 'expected': expected,
                   'main': req['main'], 'tools': req['tools'], 'record_sha256': req['record_sha256'], 'seconds': times}
+        if op == 'recover-step5':
+            from .production_recovery import execute
+            return {**result, **execute(root, req, report, auth, check_source)}
         if op == 'status':
             pr = pw.api('pulls/' + str(req['pr']))
-            prs.associated(req, pr, req['product'], owner(req['product'], parent=req['main']))
+            marker = prs.pr_owner(req)
+            prs.associated(req, pr, req['product'], marker)
             with measured(times, 'ci'):
-                result.update(prs.ci_status(req, pr, report['package_ci']))
+                result.update(prs.ci_status(req, pr, report['package_ci'],
+                                            recovered=marker != owner(req['product'], parent=req['main'])))
             return result
         # The private local root may recover its own nonce. A fresh runner cannot claim a remote lease.
         area = io.safe(root, 'pw-' + req_id[:16])
-        if not recover_delivery:
+        replay_delivery = 'delivery' in req and report['work_head'] != expected
+        if not recover_delivery and not replay_delivery:
             try:
                 area.mkdir(mode=0o700)
             except FileExistsError:
@@ -262,15 +301,17 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
             else:
                 from .puzzle_production.authoring_builder import write_new
                 write_new(area / 'request-id', req_id.encode())
-        require(io.read(area, 'request-id', 64, missing=recover_delivery) == req_id.encode(),
-                'Original private request directory required')
+        if area.exists() or recover_delivery or not replay_delivery:
+            require(io.read(area, 'request-id', 64, missing=recover_delivery) == req_id.encode(),
+                    'Original private request directory required')
         if op == 'retire':
             with measured(times, 'publication'):
                 check_invocation()
                 status = retire(area, req, auth, token)
             return {**result, 'status': status, 'next': 'Retirement verified against confirmed main.'}
         work, product = report['work_head'], report['product']
-        replay_delivery = 'delivery' in req and work != expected
+        replay_step5 = op == 'step5' and req['format'] == delivery.WIRE_V2 and work != expected
+        replay = replay_delivery or replay_step5
         intent = None
         if io.safe(area, 'picross-production').exists():
             base, db = ws.store_for(area, pw.REPO)
@@ -281,17 +322,14 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
                         'Foreign local operation directory')
                 state = ws.gitdir(data)
                 pending = (state / pw.JOURNAL).exists()
-                if not replay_delivery or pending:
-                    raw = io.read(state, 'pw-remote-intent.json', 4096, missing=not pending or not replay_delivery)
+                if not replay or pending:
+                    raw = io.read(state, 'pw-remote-intent.json', 4096, missing=not pending or not replay)
                     if raw:
                         intent = exact_keys(io.json_bytes(raw, 4096), {'id', 'main', 'product'})
                         require(intent['id'] == req_id and intent['main'] == req['main']
                                 and (op == 'step5' or intent['product'] is None), 'Different private operation intent')
         require(not recover_delivery or replay_delivery and intent,
                 'Resume the pushed successor with its original private intent and pending publisher journal')
-        local_owner = intent and (ws.gitdir(data) / 'work-production-catalog-owner').is_file()
-        require(report['catalog_lease'] == 'free' or local_owner,
-                'Catalog lease occupied. Owning operator must resume with the original private worktree and journal.')
         if intent:
             product = intent['product']
             if product is not None:
@@ -299,7 +337,7 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
             with measured(times, 'publication'):
                 check_invocation()
                 work = pw.push_job(data, job, expected, auth=auth, token=token,
-                                   remote_request={**intent, 'recover_pushed': True} if replay_delivery else intent)
+                                   remote_request={**intent, 'recover_pushed': True} if replay else intent)
         elif work == expected:
             with measured(times, 'bootstrap'):
                 paths = ws.prepare(area, job, req['tools'], req['main'], expected,
@@ -308,14 +346,19 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
             with measured(times, 'fetch_originals'):
                 pw.resume(data, job, expected, auth=auth, token=token)
             original = io.json_bytes(io.read(data, current.path(job), current.LIMIT), current.LIMIT)
-            from . import production_remote_steps as steps
-            with measured(times, 'computation'), tempfile.TemporaryDirectory(dir=paths['temporary']) as tmp:
-                if op == 'step3':
-                    result.update(steps.step3(req, original, data, Path(tmp)))
-                elif op == 'step4':
-                    result.update(steps.step4(req, original, data, Path(tmp)))
-                else:
-                    product = steps.step5(req, req_id, original, data, Path(paths['integration']), Path(tmp))
+            saved = checkpoint.previous() if checkpoint else None
+            if saved:
+                check_source()
+                product = checkpoint.restore(saved, data, paths, original)
+            else:
+                from . import production_remote_steps as steps
+                with measured(times, 'computation'), tempfile.TemporaryDirectory(dir=paths['temporary']) as tmp:
+                    if op == 'step3':
+                        result.update(steps.step3(req, original, data, Path(tmp)))
+                    elif op == 'step4':
+                        result.update(steps.step4(req, original, data, Path(tmp)))
+                    else:
+                        product = steps.step5(req, req_id, original, data, Path(paths['integration']), Path(tmp))
             if result.get('status') in ('no-op', 'diagnosed'):
                 check_invocation()
                 require(preflight(root, req, auth)['work_head'] == expected, 'Read-only raster source changed')
@@ -324,7 +367,18 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
                 check_invocation()
                 intent = {'id': req_id, 'main': req['main'], 'product': product if op == 'step5' else None}
                 current._atomic(ws.gitdir(data), 'pw-remote-intent.json', current.encoded(intent))
-                work = pw.push_job(data, job, expected, auth=auth, token=token, remote_request=intent)
+                publication = {**intent, 'release_sha256': digest(snapshot['release'])} if checkpoint else intent
+                try:
+                    work = pw.push_job(data, job, expected, auth=auth, token=token, remote_request=publication)
+                except writer_wait.BusyTimeout:
+                    if checkpoint is None:
+                        raise
+                    checkpoint.mark_required()
+                    check_source()
+                    name = checkpoint.save(data, intent, publication['release_sha256'])
+                    check_source()
+                    return {**result, 'status': 'timeout', 'checkpoint': name,
+                            'next': 'After retention, rerun the failed worker jobs of this same Actions run.'}
         require(git.remote_head(root, 'refs/heads/content/pw/' + job) == work and
                 owner(work, parent=expected) == req_id, 'Work publication not confirmed')
         published = pw.remote_record(work, job)
@@ -345,11 +399,20 @@ def run(root, req, auth, token, *, diagnose=False, recover_delivery=False, check
             result['next'] = ('Inspect the bound original and prepared PNG of each candidate.'
                               if 'prepare' in req['input'] else 'Read the current background assessments.')
         if op == 'step5':
+            completed = pw.bound_record(published, job)
+            require(completed['state'] == 'registered' and completed['integration']['commit'] == product,
+                    'Published Completion does not bind the product commit')
             require(git.remote_head(root, 'refs/heads/main') == req['main'] and
                     git.remote_head(root, 'refs/heads/' + prs.product_branch(job)) == product and
                     owner(product, parent=req['main']) == req_id, 'Product publication not confirmed on bound basis')
             with measured(times, 'publication'):
                 check_invocation()
+                if req['format'] == delivery.WIRE_V2:
+                    metadata = prs.draft_metadata(req, req_id)
+                    pr = prs.product_pr(req, product, req_id, actor=True)
+                    return {**result, 'status': 'pr-bound' if pr else 'pr-ready', 'head': product,
+                            'pr': pr['number'] if pr else None, 'draft_pr': metadata,
+                            'next': 'Read the published generation and bind the product PR through the connector.'}
                 try:
                     pr = prs.product_pr(req, product, req_id, create=True)
                 except github_rest.Failure as exc:
@@ -367,8 +430,10 @@ TITLE = 'PW remote request v1'
 
 
 def envelope(req, mode):
-    require(mode in ('preflight', 'execute'), 'Invalid request mode')
-    value = {'mode': mode, 'request': request(req)}
+    req = request(req)
+    require(mode in ('preflight', 'execute') and (req['operation'] != 'continue' or mode == 'execute'),
+            'Invalid request mode')
+    value = {'mode': mode, 'request': req}
     name = PREFIX + req['job'] + '/' + digest(value)
     message = TITLE + '\n\n' + current.encoded(value).decode().rstrip('\n')
     return name, message
@@ -453,6 +518,11 @@ def main():
                     require(ws.git(TOOLS, 'rev-parse', 'HEAD') == req['tools'] and not ws.changes(TOOLS),
                             'Clean pinned tool checkout required')
                     if args.action == 'route':
+                        if req['operation'] == 'continue':
+                            require(mode == 'execute', 'Continuation is already read-only')
+                            outputs({'route': 'continue'})
+                            print(json.dumps({'route': 'continue'}, sort_keys=True))
+                            return
                         reading = req['operation'] in delivery.READS
                         if reading:
                             _, record, _ = inspect.bound(root, req)
@@ -472,15 +542,24 @@ def main():
                             outputs({'artifact': result['artifact']})
                     print(json.dumps(result, sort_keys=True))
                     return
-                require(req['operation'] not in delivery.READS, 'Reader request sent to the product writer')
-                result = run(root, req, args.auth, token, diagnose=diagnose, check_invocation=check_invocation)
+                require(req['operation'] not in (*delivery.READS, 'continue'), 'Reader request sent to the product writer')
+                checkpoint = None
+                if (args.action == 'worker' and not diagnose and pw.REPO == 'venomenon328/picross'
+                        and req['operation'] in ('step3', 'step4', 'step5')):
+                    from .production_remote_checkpoint import Checkpoint
+                    checkpoint = Checkpoint(root, req, source, int(os.environ['GITHUB_RUN_ID']),
+                                            int(os.environ['GITHUB_RUN_ATTEMPT']),
+                                            mark_required=lambda: outputs({'timeout_required': 'true'}))
+                result = run(root, req, args.auth, token, diagnose=diagnose, check_invocation=check_invocation,
+                             checkpoint=checkpoint)
                 if args.action == 'worker-preflight':
-                    if mode == 'execute' and req['operation'] != 'status':
-                        require(result['catalog_lease'] == 'free',
-                                'Catalog lease occupied. Resume from the owning private journal before starting a new runner.')
                     images = (mode == 'execute' and req['operation'] != 'status'
-                              and not ('delivery' in req and result['work_head'] != req['expected']))
+                              and not (('delivery' in req or req['operation'] == 'step5'
+                                        and req['format'] == delivery.WIRE_V2)
+                                       and result['work_head'] != req['expected']))
                     outputs({'images': str(images).lower()})
+                elif result.get('status') == 'timeout':
+                    outputs({'checkpoint': result['checkpoint']})
                 else:
                     handoff = result.get('deliver', False)
                     if handoff:
@@ -495,6 +574,10 @@ def main():
                         check_invocation()
                         pw.delete_ref(TOOLS, ref, source)
                         result['request_ref_removed'] = True
+                        if (mode == 'execute' and (req['operation'] == 'recover-step5'
+                                or req['operation'] == 'step5' and req['format'] == delivery.WIRE_V2)
+                                and result.get('status') in ('pr-ready', 'pr-bound')):
+                            outputs({'continuation': 'true'})
                         if 'delivery' in req and mode == 'execute':
                             result['next'] = 'No requested result was published. Inspect an existing candidate separately.'
             else:
@@ -503,7 +586,8 @@ def main():
                     pw.repository_check(pw.REPO)
                     result = submit(TOOLS, req, 'preflight' if args.diagnose_only else 'execute')
                 else:
-                    require(args.action != 'execute' or 'delivery' not in req, 'Submit result delivery through Actions')
+                    require(req['operation'] != 'continue' and (args.action != 'execute' or 'delivery' not in req),
+                            'Submit result delivery through Actions')
                     result = run(root, req, args.auth, token, diagnose=args.action == 'preflight',
                                  recover_delivery=args.action == 'recover')
         print(json.dumps(result, sort_keys=True))
