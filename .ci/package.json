@@ -1,5 +1,5 @@
 {
-  "core_change": "Validate the isolated CAT-CONS fixture with the pinned product reader. The synthetic repository has no player project.",
+  "core_change": "Route production plans with real branch, base and head to the trusted product reader. Keep the existing fixture catalog gate.",
   "evidence": {
     "expires": null,
     "mode": "none",
@@ -8,8 +8,8 @@
   "format": "development-ci-plan/v1",
   "issue": "https://github.com/venomenon328/picross-remote-test/issues/1",
   "modules": [],
-  "omitted": "Synthetic fixture data only. The current reader checked the row and eight bound files. No product code changed.",
-  "package": "PW-IMPORT-A-T02-Catalog",
-  "purpose": "Bind the existing synthetic runtime row to the matching CAT-CONS record and Test category.",
+  "omitted": "This isolated fixture has no player project. The pinned source checks the actual integration diff and catalog originals.",
+  "package": "PW-FINAL-A-T02-Reader",
+  "purpose": "Read synthetic first integration plans with the pinned product CI implementation.",
   "test_changes": []
 }
