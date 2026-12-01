@@ -1,0 +1,33 @@
+name: Recheck REC-A-B01 T02 originals
+on:
+  push:
+    branches: [chore/938-b01-t02-originals]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.13'
+      - name: Read the original requests, worker logs, Git trees and published pairs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECOVERY_SOURCE: ${{ github.workspace }}
+          RECOVERY_OUTPUT: ${{ runner.temp }}/proof
+          PICROSS_PW_REMOTE_TEST: '1'
+        run: |
+          set -o pipefail
+          mkdir -p "$RECOVERY_OUTPUT"
+          python -B tools/review_938/t02.py 2>&1 | tee "$RECOVERY_OUTPUT/t02.log"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: REC-A-T02-7b7eacf-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/
+          if-no-files-found: error
+          retention-days: 7

@@ -407,7 +407,7 @@ def catalog_writer(root, main, *, owner=None):
                 release(held)
 
 
-def metadata_commit(root, parent, files, message):
+def metadata_commit(root, parent, files, message, *, commit_tree=None):
     """Construct from the expected remote tree. Never stage the actor's worktree."""
     with tempfile.TemporaryDirectory(prefix='work-index-', dir=workspace.gitdir(root)) as directory:
         env = {**os.environ, 'GIT_INDEX_FILE': str(Path(directory) / 'index')}
@@ -417,7 +417,8 @@ def metadata_commit(root, parent, files, message):
         for name, raw in files.items():
             blob = git('hash-object', '-w', '--stdin', data=raw)
             git('update-index', '--add', '--cacheinfo', '100644', blob, name)
-        return git('commit-tree', git('write-tree'), '-p', parent, '-m', message)
+        tree = git('write-tree')
+        return commit_tree(tree) if commit_tree else git('commit-tree', tree, '-p', parent, '-m', message)
 
 
 def upload(release_id, tag, asset_name, data):

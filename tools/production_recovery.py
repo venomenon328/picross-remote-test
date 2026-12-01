@@ -33,14 +33,45 @@ def owned_pair(saved, work, product):
     return (work, product) in ((saved['expected'], saved['previous_product']), (saved['work'], saved['head']))
 
 
+def pair_originals(api, req, product):
+    previous = reader.embedded_request(product)
+    proof = {}
+    if previous is None:
+        # Legacy work commits used the process's Git identity and clock.
+        # Only the independently observed publication identifies that exact OID.
+        from . import production_remote_continuation as continuation
+        main = product['parents'][0]['sha']
+        generation = reader.owner(product, product['sha'], main)
+        trigger, worker = continuation.locate(api, main, req['job'], generation, None)
+        proof['worker'] = continuation.worker_originals(api, trigger, worker, continuation.original_log)
+        proof['invocation'] = api('git/commits/' + proof['worker']['trigger']['head_sha'])
+        proof['basis'] = api('git/commits/' + main)
+        previous = reader.recovery_input(continuation.invocation(proof['invocation']))
+    parent = api('git/commits/' + previous['expected'])
+    tree = parent['tree']['sha']
+    trees = []
+    for component in current.path(req['job']).split('/'):
+        page = api('git/trees/' + tree)
+        require(page['sha'] == tree and page['truncated'] is False, 'Incomplete recovery work tree')
+        entries = {row['path']: [row['mode'], row['sha']] for row in page['tree']}
+        require(len(entries) == len(page['tree']) and component in entries, 'Missing recovery record path')
+        trees.append(entries)
+        tree = entries[component][1]
+    return {**proof, 'parent': parent, 'trees': trees}
+
+
 def predecessor_originals(api, req):
     def commit(oid):
         return api('git/commits/' + oid)
     options = req['input']
     origin = commit(options['origin_request'])
     require(len(origin['parents']) == 1, 'Expected one original invocation parent')
-    return dict(origin=origin, origin_main=commit(origin['parents'][0]['sha']),
-                work=commit(req['expected']), product=commit(options['product']))
+    product = commit(options['product'])
+    originals = dict(origin=origin, origin_main=commit(origin['parents'][0]['sha']),
+                     work=commit(req['expected']), product=product)
+    if reader.product_origin(product, req['job'])[0] is not None:
+        originals['pair'] = pair_originals(api, req, product)
+    return originals
 
 
 def inspect(root, req, auth):
@@ -82,6 +113,7 @@ def inspect(root, req, auth):
                 and work_commit['message'] == product_commit['message']
                 and reader.product_origin(product_commit, job) == (options['origin_request'], marker),
                 'Different recovery successor')
+        reader.verify_pair(req, record, work_commit, product_commit, pair_originals(pw.api, req, product_commit), marker)
     else:
         product = options['product']
         require(original['product']['parents'][0]['sha'] != req['main'] or merged,
@@ -137,22 +169,28 @@ def product_diff(root, job, parent, product, *, legacy_request=None):
     plans.validate(plan, plans.changed_metadata(parent, product, root=root), prs.product_branch(job), read)
 
 
-def recovery_message(req, report):
-    return (f"Recover {req['job']} {req['input']['origin_request']} {report['marker']}\n\n"
-            f"PW-Remote: {reader.digest(req)}")
-
-
 def verify_candidates(data, req, report, record, work, head):
     expected, job = req['expected'], req['job']
     ws.check_commit(work)
     ws.check_commit(head)
     source = GitSource(data)
-    message = recovery_message(req, report)
+    message = reader.pair_message(req, report['marker'])
+    published_legacy = (report['work_head'] == work and report['product'] == head
+                        and ' pair-v2 ' not in ws.git(data, 'show', '-s', '--format=%s', head))
+    if published_legacy:
+        # inspect independently checked the original worker's exact pair.
+        message = (f"Recover {job} {req['input']['origin_request']} {report['marker']}\n\n"
+                   f"PW-Remote: {reader.digest(req)}")
     name = current.path(job)
     require(ws.git(data, 'show', '-s', '--format=%P', work) == expected
             and all(ws.git(data, 'show', '-s', '--format=%B', oid) == message for oid in (work, head))
             and plans.changed_metadata(expected, work, root=data) == {name: ('100644', '100644', 'M')},
             'Different candidate work, product or operation binding')
+    if not published_legacy:
+        timestamp = int(ws.git(data, 'show', '-s', '--format=%ct', head))
+        tree = ws.git(data, 'rev-parse', work + '^{tree}')
+        require(reader.object_id('commit', reader.pair_commit(tree, expected, message, timestamp)) == work,
+                'Different candidate work identity')
     product_diff(data, job, req['main'], head)
     require(current_delivery.same(current_delivery.from_source(source, head, job), record['integration']['result']),
             'Recovered delivery differs from Completion')
@@ -168,11 +206,16 @@ def candidates(data, target, req, report, record):
     result = record['integration']['result']
     changes = catalog_integration.confirmed_registration(target, source, old, record, result)
     changes[plans.PLAN_PATH] = current.encoded(plans.package(job))
-    message = recovery_message(req, report)
+    message = reader.pair_message(req, report['marker'])
     head = pw.metadata_commit(data, req['main'], changes, message)
     after = deepcopy(record)
     after['integration']['commit'] = head
-    work = pw.metadata_commit(data, expected, {current.path(job): current.encoded(after)}, message)
+    timestamp = int(ws.git(data, 'show', '-s', '--format=%ct', head))
+    def work_commit(tree):
+        raw = reader.pair_commit(tree, expected, message, timestamp)
+        return git.git(data, 'hash-object', '-t', 'commit', '-w', '--stdin', data=raw).decode().strip()
+    work = pw.metadata_commit(data, expected, {current.path(job): current.encoded(after)}, message,
+                              commit_tree=work_commit)
     return work, head
 
 

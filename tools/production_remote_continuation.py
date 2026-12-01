@@ -245,8 +245,10 @@ def collect(api, repository, main, job, run_id, attempt, *, source=None, control
                 workflow_file=api('contents/' + reader.WORKFLOW_PATH + '?ref=' + main))
     pr = reader.pr_slot(pulls)
     if req['format'] == reader.RECOVERY:
-        from .production_recovery import predecessor_originals
+        from .production_recovery import predecessor_originals, pair_originals
         data['recovery_predecessor'] = predecessor_originals(api, req)
+        if reader.embedded_request(product_commit) is not None:
+            data['recovery_pair'] = pair_originals(api, req, product_commit)
     if pr:
         data['pr'] = api(f'pulls/{pr["number"]}')
     if kind == 'ci':
@@ -263,7 +265,7 @@ def stage(output, context, data, code, now):
     # Actions reports its retention deadline at second precision and can
     # timestamp it just before the runner's staging clock.
     expires = now.replace(microsecond=0) + timedelta(hours=23, minutes=59)
-    version = reader.RECOVERED_FORMAT if 'recovery_predecessor' in data else reader.FORMAT
+    version = reader.continuation_format(data)
     manifest = dict(format=version, purpose=reader.PURPOSE, context=context,
                     expires=expires.isoformat(),
                     files={name: {'bytes': len(raw), 'sha256': reader.sha256(raw).hexdigest()}
