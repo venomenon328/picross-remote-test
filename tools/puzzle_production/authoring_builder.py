@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
 import ctypes
+import errno
 from io import BytesIO
+from contextvars import ContextVar
+import threading
+import hashlib
 import os
 from pathlib import Path
 import subprocess
+from tools.production_workspace import processes
 import sys
 import tempfile
 import time
 import zipfile
 
-from . import authoring_package as ap, catalog_io as io
+from . import authoring_package as ap, catalog_io as io, writer_wait
 from .authoring_build_contract import BACKGROUND_FORMAT, validate_request, validate_phase
 from .contract import Aborted, InvalidInput, canonical_bytes, digest, exact_keys
 from . import authoring_workflow as workflow
@@ -51,32 +56,91 @@ def mkdir(root, name):
     return path
 
 
-@contextmanager
-def writer(lock):
-    """Stable lock inode, released by OS on exit/kill; never delete a live lock."""
-    lock = io.external(lock)
-    with lock.open('a+b') as stream:
-        if stream.seek(0, os.SEEK_END) == 0:
-            stream.write(b'\0')
-            stream.flush()
-        stream.seek(0)
+def _file_lock(stream, acquire):
+    if os.name == 'nt':
+        # LockFile reports ERROR_LOCK_VIOLATION separately from access/path failures.
+        # Byte-range locks may extend beyond EOF, even on a newly created file.
+        from ctypes import wintypes
+        import msvcrt
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        call = kernel.LockFile if acquire else kernel.UnlockFile
+        call.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+        call.restype = wintypes.BOOL
+        if not call(msvcrt.get_osfhandle(stream.fileno()), 0, 0, 1, 0):
+            error = ctypes.get_last_error()
+            if acquire and error == 33:
+                return False
+            raise ctypes.WinError(error)
+    else:
+        import fcntl
         try:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB if acquire else fcntl.LOCK_UN)
         except OSError as exc:
-            raise BuildError('Another authoring writer owns the publication lock') from exc
+            if acquire and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            raise
+    return True
+
+
+@contextmanager
+def writer(lock, *, wait=False):
+    """Stable inode shared with older writers. Only current PW callers opt into waiting."""
+    if wait:
+        key = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(lock)))).hexdigest()
+        phase = writer_wait.acquisition(writer_wait.LOCAL, key)
+    else:
+        phase = nullcontext((None, None))
+    with io.external(lock).open('a+b') as stream, phase as (busy, acquired):
+        while not _file_lock(stream, True):
+            if busy is None:
+                raise BuildError('Another authoring writer owns the publication lock')
+            busy()
+        try:
+            if acquired:
+                writer_wait.validate()
+                acquired()
+            yield
+        finally:
+            _file_lock(stream, False)
+
+
+_job_locks = ContextVar('authoring_job_locks', default=frozenset())
+
+
+@contextmanager
+def job_writer(db, job, *, wait=True):
+    """Same job, same common Git directory, including linked worktrees and nested FINAL."""
+    from . import current_authoring
+    current_authoring.path(job)
+    key = (os.getpid(), threading.get_ident(), db, job)
+    held = _job_locks.get()
+    if key in held:
+        yield
+        return
+    with writer(io.safe(db, 'authoring-job-' + job + '.lock'), wait=wait):
+        scope = _job_locks.set(held | {key})
         try:
             yield
         finally:
-            stream.seek(0)
-            if os.name == 'nt':
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            _job_locks.reset(scope)
+
+
+@contextmanager
+def authoring_writer(root, jobs, *, wait=True):
+    db = git_root(root)
+    binding = None
+    if (root / '.git').is_file():
+        from tools import production_git_workspace as workspace
+        binding = workspace.read_binding(root)
+    ids = set(jobs)
+    if binding:
+        ap.require(binding['role'] == 'job' and ids == {binding['job']}, 'Wrong authoring worktree')
+    with ExitStack() as locks:
+        for job in sorted(ids):
+            locks.enter_context(job_writer(db, job, wait=wait))
+        if not binding:
+            locks.enter_context(writer(db / 'authoring-builder.lock', wait=wait))
+        yield
 
 
 def publish_directory(stage, target):
@@ -114,7 +178,7 @@ def index_value(raw):
 
 def git_root(root):
     def git(*args):
-        run = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=15)
+        run = processes.run(['git', '-C', str(root), *args], capture_output=True, timeout=15)
         ap.require(run.returncode == 0, 'Repository publication requires a verified Git checkout')
         return run.stdout.decode('utf-8').strip()
     ap.require(io.external(git('rev-parse', '--show-toplevel')) == root, 'publish-to must be the checkout root')
@@ -336,8 +400,9 @@ def build(request, source_root, output_root, publish_to=None, *, history_repo=No
             # Capture the index before the long validation, not only at commit.
             checkpoint('index-read')
             parent = mkdir(root, directory.rsplit('/', 1)[0])
-            lock = gitdir / 'authoring-builder.lock' if gitdir else output / '.authoring-builder.lock'
-            with writer(lock):
+            lock = (authoring_writer(root, [r['handoff']['puzzle_id']], wait=False) if gitdir else
+                    writer(output / '.authoring-builder.lock'))
+            with lock:
                 if current:
                     from tools.production_workspace import current_view
                     view_before = current_view.observe(root, r['handoff']['puzzle_id'])
