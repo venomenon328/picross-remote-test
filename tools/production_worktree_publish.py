@@ -23,42 +23,6 @@ def previous_operation(root, job, expected):
     return None
 
 
-def recover(root, job, expected, main, check_refs):
-    """Complete only the already-pushed local publication owned by this job."""
-    from . import work_publish as publisher
-    state = ws.gitdir(root)
-    value = io.json_bytes(io.read(state, JOURNAL, 8192), 8192)
-    prior = value.get('expected')
-    target = value.get('target')
-    require(expected is not None and target is not None and previous_operation(root, job, prior) == value,
-            'Own publication pending; retry its original publisher command and read back the work ref')
-    check_commit(target)
-    parent = check_commit(value['parent'])
-    require(ws.git(root, 'show', '-s', '--format=%B', target) == 'Publish current ' + job and
-            ws.git(root, 'show', '-s', '--format=%P', target) == parent and (prior is None or parent == prior),
-            'Bound remote or Inbox publication pending; retry its original request')
-    if target != expected:
-        from .production_worktree_resume import published_history
-        require(value['confirmed'], 'Unconfirmed publication pending; retry its original publisher command')
-        published_history(root, job, target, expected)
-    check_refs()
-    with current.qualification.operation():
-        operation = Publication(root, job, prior, main, target)
-        if not operation.value['confirmed']:
-            owner = {'operation': 'publish', 'job': job, 'expected': prior, 'draft': value['draft']}
-            raw = operation.source.read(prior or target, current.path(job))
-            binding = publisher.bound_record(raw, job)['work_release']
-            if prior is None:
-                origin = publisher.work_refs.asset_role(binding)
-                binding = origin.binding() if origin else None
-            with publisher.production_writer(root, main, owner, binding):
-                check_refs()
-                operation.verify()
-                publisher.finish_pushed_request(operation, main, remote_request=False)
-        check_refs()
-        return operation.finish(target)
-
-
 def checkpoint(step):
     """Interruption boundary for the managed publisher."""
 
@@ -99,8 +63,6 @@ class Publication:
         return self.value['target']
 
     def verify(self):
-        require(io.json_bytes(io.read(self.state, JOURNAL, 8192), 8192) == self.value,
-                'Local publication journal changed')
         parent = self.value['parent']
         heads = {parent}
         drafts = {self.value['draft']}

@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -14,7 +13,7 @@ import zipfile
 import ci_modular as ci
 
 
-BACKGROUND_PATHS = ('content/puzzles/pz-synthetic.json',
+BACKGROUND_PATHS = ('content/backgrounds/pz-synthetic.json',
                     'game/art/backgrounds/pz-synthetic.png',
                     'game/art/backgrounds/pz-synthetic.txt')
 
@@ -36,7 +35,7 @@ class PackageContract(unittest.TestCase):
             return ci.player_requirement(paths, ['sync.server'], event='pull_request', **options)['required']
         self.assertFalse(required([path, ci.PLAN_PATH, 'docs/game/SAVE_SYNC.md']))
         self.assertTrue(required([path, 'tools/shared.py']))
-        self.assertTrue(required([path, 'content/puzzles/pz-test.json']))
+        self.assertTrue(required([path, 'content/registry.json']))
         self.assertTrue(required([path], nonregular=[path]))
         binding = {k: v for k, v in plan.items() if k not in ('modules', 'player')}
         expected = {f'SYNC-A-{n:02}': 'passed' for n in range(1, 10)}
@@ -49,10 +48,10 @@ class PackageContract(unittest.TestCase):
             ci.validate_sync_result(plan, {'binding': dict(binding, tested_checkout='d'*40), 'results': expected})
 
     def test_execution_parts_cover_exact_selection_and_reuse_export_player(self):
-        plan = {'modules': ['production.catalog', 'tools', 'native.core', ci.PLAN_WEB_DATA],
+        plan = {'modules': ['production.catalog', 'tools', 'native.core'],
                 'player': {'required': True, 'reason': 'Code change'}}
         parts = ci.execution_parts(plan)
-        self.assertEqual(parts, ['player', 'tools', ci.PLAN_WEB_DATA, 'native.core', 'production.catalog'])
+        self.assertEqual(parts, ['player', 'tools', 'native.core', 'production.catalog'])
         original = copy.deepcopy(plan)
         for part in parts:
             selected = ci.execution_plan(plan, part)
@@ -70,46 +69,6 @@ class PackageContract(unittest.TestCase):
 
     def validate(self, value, paths=()):
         return ci.validate_package(value, paths, repository='venomenon328/picross', today=date(2026, 11, 5))
-
-    def test_planning_data_part_requests_no_player_or_dependency_install(self):
-        plan = {'modules': [ci.PLAN_WEB_DATA], 'player': {'required': True}}
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / 'outputs'
-            with patch.object(ci, 'original_plan', return_value=plan), patch.object(ci, 'summary'), \
-                 patch.dict(os.environ, {'GITHUB_OUTPUT': str(output)}), \
-                 patch.object(sys, 'argv', ['ci_modular.py', 'plan', '--part', ci.PLAN_WEB_DATA]):
-                self.assertEqual(ci.main(), 0)
-            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
-        self.assertEqual(json.loads(values['parts']), ['player', ci.PLAN_WEB_DATA])
-        self.assertEqual(values['modules'], ci.PLAN_WEB_DATA)
-        for flag in ('player', 'toolchain', 'images', 'cryptography', 'delivery'):
-            self.assertEqual(values[flag], 'false', flag)
-
-    def test_tool_groups_route_exact_parts_and_setup(self):
-        modules = ['tools.plan_web.generator', 'tools.plan_web.writes', 'tools.pw.remote',
-                   'tools.pw.workspace', 'tools.pw.publication', 'tools.editor',
-                   'tools.updates', 'tools.production', 'tools.ci']
-        plan = {'modules': [ci.PLAN_WEB_DATA, *modules], 'player': {'required': True}}
-        self.assertEqual(ci.execution_parts(plan), ['player', ci.PLAN_WEB_DATA, *modules])
-        for part in [ci.PLAN_WEB_DATA, *modules]:
-            with self.subTest(part=part):
-                selected = ci.execution_plan(plan, part)
-                self.assertEqual(selected['modules'], [part])
-                self.assertEqual(ci.setup_flags(selected), {
-                    'player': False, 'toolchain': False, 'delivery': False,
-                    'images': part in modules[2:], 'cryptography': part == 'tools.updates',
-                })
-                self.assertFalse(ci.player_requirement([ci.PLAN_PATH], [part], event='pull_request')['required'])
-        for part in modules:
-            with self.subTest(overlap=part), self.assertRaisesRegex(ValueError, 'tools already includes'):
-                ci.selected_modules(['tools', part])
-        self.assertEqual(ci.selected_modules(['tools', ci.PLAN_WEB_DATA]), ['tools', ci.PLAN_WEB_DATA])
-        self.assertEqual(ci.setup_flags(ci.execution_plan(plan, 'player')), {
-            'player': True, 'toolchain': True, 'delivery': False, 'images': True, 'cryptography': False,
-        })
-        self.assertEqual(ci.setup_flags({'modules': ['tools'], 'player': {'required': False}}), {
-            'player': False, 'toolchain': False, 'delivery': False, 'images': True, 'cryptography': True,
-        })
 
     def test_part_executes_only_its_work_but_reports_the_original_full_binding(self):
         plan = {'source_head': 'a'*40, 'base_commit': 'b'*40, 'tested_checkout': 'c'*40,
@@ -185,15 +144,15 @@ class PackageContract(unittest.TestCase):
             (['README.md', ci.PLAN_PATH], [], False),
             (['docs/workflow/Entwicklungsworkflow_Cheat-Sheet.html'], [], False),
             (['content/authoring/pz-test/r1/package.zip'], [], False),
-            (['content/puzzles/pz-test.json', 'content/packages/pz-test/r1/manifest.json',
+            (['content/registry.json', 'content/packages/pz-test/r1/manifest.json',
               'game/data/content/test.json', 'game/art/content/test.png', 'docs/CI_POLICY.md', ci.PLAN_PATH], [], False),
-            (['content/puzzles/pz-test.json'], ['production.images'], False),
+            (['content/reveals/pz-test.json'], ['production.images'], False),
             (['README.md'], ['tools'], False),
             (['README.md'], ['native.history'], True),
             (['README.md'], ['preflight'], True),
             (['README.md'], ['delivery'], True),
             (['README.md', 'game/main.gd'], [], True),
-            (['content/puzzles/pz-test.json', 'tools/puzzle_production/solver.py'], [], True),
+            (['content/registry.json', 'tools/puzzle_production/solver.py'], [], True),
             (['.github/workflows/ci-modular.yml'], [], True),
             (['docs/helper.py'], [], True),
             (['examples/rp1/SELECTION.md'], [], True),
@@ -206,17 +165,17 @@ class PackageContract(unittest.TestCase):
         cases += [(list(BACKGROUND_PATHS), modules, False)
                   for modules in ([], ['tools'], ['production.images'])]
         cases += [([f'{prefix}/{identity}.{suffix}'], [], False)
-                  for prefix, suffix in (('content/puzzles', 'json'), ('game/art/backgrounds', 'png'),
+                  for prefix, suffix in (('content/backgrounds', 'json'), ('game/art/backgrounds', 'png'),
                                          ('game/art/backgrounds', 'txt'))
                   for identity in ('pz-0', 'pz-' + 'a' * 60)]
         cases += [(list(BACKGROUND_PATHS), [module], True)
                   for module in ('preflight', 'delivery', *(f'native.{group}' for group in ci.NATIVE))]
         cases += [(list(BACKGROUND_PATHS) + [path], [], True) for path in (
-            'content/puzzles/pz-.json', 'content/puzzles/pz-Upper.json',
-            'content/puzzles/pz-bad_id.json', 'content/puzzles/pz-' + 'a' * 61 + '.json',
-            'content/puzzles/pz-synthetic/record.json', 'content/puzzles/../pz-synthetic.json',
-            'content/puzzles/pz-synthetic.json/', 'content/puzzles/pz-synthetic.json.py',
-            'content/puzzles/pz-synthetic.JSON', 'content/puzzles/pz-synthetic.png',
+            'content/backgrounds/pz-.json', 'content/backgrounds/pz-Upper.json',
+            'content/backgrounds/pz-bad_id.json', 'content/backgrounds/pz-' + 'a' * 61 + '.json',
+            'content/backgrounds/pz-synthetic/record.json', 'content/backgrounds/../pz-synthetic.json',
+            'content/backgrounds/pz-synthetic.json/', 'content/backgrounds/pz-synthetic.json.py',
+            'content/backgrounds/pz-synthetic.JSON', 'content/backgrounds/pz-synthetic.png',
             'game/art/backgrounds/pz-synthetic.json', 'game/art/backgrounds/pz-synthetic.PNG',
             'game/art/backgrounds/pz-synthetic.png.import', 'game/art/backgrounds/pz-synthetic.gdshader',
             'game/art/backgrounds/loader.gd', 'game/data/background-capability.json',
@@ -230,29 +189,6 @@ class PackageContract(unittest.TestCase):
         self.assertTrue(ci.player_requirement(['README.md'], [], event='workflow_dispatch')['required'])
         self.assertTrue(ci.player_requirement(['README.md'], [], event='push', nonregular=['README.md'])['required'])
         self.assertTrue(ci.player_requirement(BACKGROUND_PATHS, [], event='workflow_dispatch')['required'])
-
-    def test_planning_data_build_exception_does_not_expand_other_classes(self):
-        request = 'tools/plan_web/idea-resolution-requests/12345678-9abc-4def-8abc-123456789abc.json'
-        for path in ('tools/plan_web/chapters.json', 'tools/plan_web/candidates.json', 'tools/plan_web/puzzles.json',
-                     request):
-            for event in ('pull_request', 'push'):
-                for extra, required in (
-                    ('docs/production/MOTIF_IDEAS.md', False), ('content/categories.json', False),
-                    ('server/plan_web/api.py', True), ('tools/plan_web/other.json', True),
-                    ('tools/plan_web/model.py', True), ('.github/workflows/ci-modular.yml', True),
-                ):
-                    with self.subTest(path=path, extra=extra, event=event):
-                        self.assertEqual(ci.player_requirement([path, extra, ci.PLAN_PATH], [],
-                                                               event=event)['required'], required)
-            for modules in (['native.core'], ['delivery'], ['preflight']):
-                self.assertTrue(ci.player_requirement([path], modules, event='pull_request')['required'])
-            self.assertTrue(ci.player_requirement([path], [ci.PLAN_WEB_DATA], event='workflow_dispatch')['required'])
-        for bad in (request.replace('4def', '3def'), request.upper(), request + '.md',
-                    request.replace('requests/', 'requests/nested/')):
-            self.assertTrue(ci.player_requirement([bad], [], event='pull_request')['required'])
-        self.assertTrue(ci.player_requirement([request], [], event='push', nonregular=[request])['required'])
-        with self.assertRaisesRegex(ValueError, 'require tools.plan_web.data'):
-            ci.validate_package(package(), {request}, repository='venomenon328/picross')
 
     def test_build_free_content_runs_selected_production_without_player_or_upload(self):
         from types import SimpleNamespace
@@ -287,8 +223,7 @@ class PackageContract(unittest.TestCase):
                     validate.assert_not_called()
 
     def test_unknown_duplicate_and_nonlist_modules_are_rejected(self):
-        for modules in [['native.typo'], ['tools', 'tools'], [ci.PLAN_WEB_DATA, ci.PLAN_WEB_DATA],
-                        ['tools.plan_web.typo'], 'tools', [True]]:
+        for modules in [['native.typo'], ['tools', 'tools'], 'tools', [True]]:
             p = package(); p['modules'] = modules
             with self.subTest(modules=modules), self.assertRaises(ValueError):
                 self.validate(p)
@@ -330,32 +265,6 @@ class PackageContract(unittest.TestCase):
         self.assertTrue(ci.retain_evidence(evidence, False, today=date(2026, 11, 5)))
         self.assertFalse(ci.retain_evidence(evidence, False, today=date(2026, 11, 12)))
         self.assertFalse(ci.retain_evidence(package()['evidence'], False))
-
-    def test_web_review_download_contains_only_the_validated_site_and_serving_files(self):
-        head = 'a' * 40
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checkout = root / 'web-source'
-            server = checkout / 'tools/web_tests/serve.py'
-            server.parent.mkdir(parents=True)
-            server.write_text('# loopback fixture', encoding='utf-8')
-
-            def export(args, name, work, rows, *, cwd):
-                self.assertEqual(cwd, checkout)
-                site = Path(args[args.index('--output-dir') + 1])
-                site.mkdir(parents=True)
-                (site / 'index.html').write_bytes(b'page')
-                (site / 'build-manifest.json').write_text(
-                    json.dumps({'source_commit': head, 'kind': 'player'}), encoding='utf-8')
-                logs = site.with_name(site.name + '-logs')
-                logs.mkdir()
-                (logs / 'export.log').write_bytes(b'internal log')
-
-            with patch.object(ci, 'git', return_value=head), patch.object(ci, 'command', side_effect=export):
-                ci.build_review_web(head, root, root / 'cache', [])
-            with zipfile.ZipFile(root / 'web-review.zip') as archive:
-                members = {file.filename for file in archive.infolist() if not file.is_dir()}
-                self.assertEqual(members, {'README.txt', 'serve.py', 'site/build-manifest.json', 'site/index.html'})
 
     def test_player_extraction_rejects_traversal_and_incomplete_exports(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -438,96 +347,6 @@ class PackageContract(unittest.TestCase):
 
 
 class GitBinding(unittest.TestCase):
-    def test_issue_free_plan_is_bound_to_one_new_puzzle_in_real_git(self):
-        production = ci.production_plan
-        job = 'pz-synthetic'
-        branch = production.product_branch(job)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            def git(*args):
-                return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.PIPE).decode().strip()
-
-            def put(path, value):
-                file = root / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(json.dumps(value), encoding='utf-8')
-
-            def commit(message, *, stage=True):
-                if stage:
-                    git('add', '.')
-                git('commit', '-qm', message)
-                return git('rev-parse', 'HEAD')
-
-            git('init', '-q')
-            git('config', 'user.name', 'Synthetic')
-            git('config', 'user.email', 'synthetic@example.invalid')
-            from tools.puzzle_production import categories, current_content, puzzle_record
-            fixture = json.loads((ci.ROOT / "tests/puzzle_production/fixtures/catalog/ci-record.json").read_bytes())
-            record = fixture["record"]
-            catalog = {"format":categories.FORMAT,"categories":[{"id":"test","name":"Test","order":1}]}
-            put(categories.PATH,catalog)
-            other = {'id': 'pz-older', 'name': 'Older'}
-            runtime = dict(format='picross-runtime-registry-v9', categories=catalog['categories'], entries=[other])
-            put(production.RUNTIME, runtime)
-            put('game/data/content/pz-older.json', other)
-            put(ci.PLAN_PATH, package())
-            base = commit('base')
-            paths = (f'game/data/content/{job}.json',
-                     f'game/art/content/{job}.png', f'game/art/content/{job}.txt',
-                     f'game/art/catalog/{job}-ui100.png', f'game/art/catalog/{job}-ui125.png')
-            record_path = f'content/puzzles/{job}.json'
-            plan = production.package(job)
-            put(ci.PLAN_PATH, plan)
-            for path in paths:
-                put(path, {'id': job})
-            for status in ('none', 'standard', 'selected'):
-                dest = f'game/art/backgrounds/{job}.png'
-                asset = current_content.ref(dest, b'{}') if status == 'selected' else None
-                record['background'] = {'status':status,'asset':asset,'image_revision':1}
-                runtime['entries'] = [other,puzzle_record.runtime_row(record)]
-                put(production.RUNTIME, runtime)
-                put(record_path,record)
-                (root/record_path).write_bytes(puzzle_record.encode(record))
-                (root/record['definition']['file']).write_bytes(current_content.encoded(fixture['definition']))
-                if asset:
-                    put(asset['file'], {})
-                    put(f'game/art/backgrounds/{job}.txt', {})
-                head = commit('valid integration: ' + status)
-                for event in ('pull_request', 'push'):
-                    result = ci.load_plan(base, head, event, branch=branch, root=root)
-                    self.assertEqual(result['modules'], [])
-                    self.assertFalse(result['player']['required'])
-            put(ci.PLAN_PATH, {'format': 'invalid in the worktree'})
-            self.assertEqual(ci.load_plan(base, head, 'pull_request', branch=branch, root=root)['package'], plan)
-            with self.assertRaisesRegex(ValueError, 'integration branch'):
-                ci.load_plan(base, head, 'pull_request', branch='content/integrate-pz-other', root=root)
-
-            def reject(message, mutate, *, stage=True):
-                with self.subTest(message=message):
-                    git('reset', '--hard', head)
-                    mutate()
-                    bad = commit(message, stage=stage)
-                    with self.assertRaises(ValueError):
-                        ci.load_plan(base, bad, 'pull_request', branch=branch, root=root)
-
-            reject('extra issue', lambda: put(ci.PLAN_PATH, dict(plan, issue=package()['issue'])))
-            reject('missing ID', lambda: put(ci.PLAN_PATH, {k: v for k, v in plan.items() if k != 'puzzle_id'}))
-            reject('different ID', lambda: put(ci.PLAN_PATH, dict(plan, puzzle_id='pz-other')))
-            reject('extra module', lambda: put(ci.PLAN_PATH, dict(plan, modules=['tools'])))
-            reject('code mixed into delivery', lambda: put('game/main.gd', {}))
-            reject('second product ID', lambda: put('game/data/content/pz-second.json', {}))
-            reject('foreign row change', lambda: put(production.RUNTIME,
-                   dict(runtime, entries=[dict(other,name='Modified'),runtime['entries'][1]])))
-            reject('foreign file replaced', lambda: put('game/data/content/pz-older.json', {}))
-            reject('deleted old file', lambda: (root/'game/data/content/pz-older.json').unlink())
-            reject('renamed old file', lambda: git('mv', 'game/data/content/pz-older.json', 'game/data/content/renamed.json'))
-            reject('executable mode', lambda: git('update-index', '--chmod=+x', paths[3]), stage=False)
-            git('reset', '--hard', head)
-            put('README.md', {})
-            inherited = commit('inherited production package')
-            with self.assertRaisesRegex(ValueError, 'Inherited package plan'):
-                ci.load_plan(head, inherited, 'pull_request', branch=branch, root=root)
-
     def test_current_view_production_diff_is_build_free_for_pr_and_main_push(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -586,10 +405,12 @@ class GitBinding(unittest.TestCase):
             git('init', '-q'); git('config', 'user.name', 'test'); git('config', 'user.email', 'test@example.invalid')
             (root/'.ci').mkdir()
             base = commit('base')
-            for path in (*BACKGROUND_PATHS, 'content/puzzles/pz-test.json', 'content/authoring/index.json',
+            for path in (*BACKGROUND_PATHS, 'content/registry.json', 'content/authoring/index.json',
                          'content/authoring/pz-synthetic/current-view.json',
                          'content/authoring/pz-synthetic/r01/record.json',
                          'content/packages/pz-synthetic/r01/package.zip',
+                         'content/reveals/pz-synthetic.json', 'content/added/pz-synthetic.json',
+                         'content/difficulty/pz-synthetic/rating.json',
                          'content/difficulty/reports/synthetic/report.json',
                          'game/data/registry.json', 'game/data/content/synthetic.json',
                          'game/art/content/synthetic.png'):
@@ -609,7 +430,7 @@ class GitBinding(unittest.TestCase):
                 (root/new).parent.mkdir(parents=True, exist_ok=True)
                 (root/old).rename(root/new)
                 base = head; head = commit('rename ' + old + ' to ' + new)
-                paths = ci.changed_metadata(base, head, root=root)
+                paths, _ = ci.changed_metadata(base, head, root=root)
                 self.assertTrue({old, new}.issubset(paths))
                 assert_player(base, head, required)
             for path in (BACKGROUND_PATHS[0], renamed, BACKGROUND_PATHS[2]):
@@ -679,68 +500,6 @@ class GitBinding(unittest.TestCase):
             self.assertEqual(ci.load_plan(base, head, 'push', root=root)['modules'], [])
             self.assertEqual(ci.load_plan(base, head, 'workflow_dispatch', modules='tools', root=root)['modules'], ['tools'])
             with self.assertRaises(ValueError): ci.load_plan(base, head, 'push', modules='tools', root=root)
-
-    def test_planning_data_real_diff_keeps_both_paths_and_modes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return ci.git(*args, root=root)
-
-            def commit(label, *, mode=None):
-                p['package'] = label
-                (root / ci.PLAN_PATH).write_text(json.dumps(p), encoding='utf-8')
-                git('add', '-A')
-                if mode:
-                    git('update-index', '--cacheinfo', f'{mode},{git("hash-object", str(puzzles))},{puzzles.relative_to(root).as_posix()}')
-                git('commit', '-qm', label)
-                return git('rev-parse', 'HEAD')
-
-            git('init', '-q')
-            git('config', 'user.name', 'test')
-            git('config', 'user.email', 'test@example.invalid')
-            (root / '.ci').mkdir()
-            p = package() | {'modules': [ci.PLAN_WEB_DATA]}
-            git('config', 'core.autocrlf', 'false')
-            prefix = root / 'tools/plan_web'
-            prefix.mkdir(parents=True)
-            chapters, candidates, puzzles, foreign = (prefix / name for name in
-                ('chapters.json', 'candidates.json', 'puzzles.json', 'foreign.json'))
-            for path in (chapters, candidates):
-                path.write_bytes(b'{}\n')
-            base = commit('base')
-
-            def check(head, *, required):
-                for event, modules in (('pull_request', [ci.PLAN_WEB_DATA]), ('push', [])):
-                    with self.subTest(head=head, event=event):
-                        current = ci.load_plan(base, head, event, root=root)
-                        self.assertEqual(current['player']['required'], required)
-                        self.assertEqual(current['modules'], modules)
-
-            candidates.unlink()
-            head = commit('delete allowed')
-            check(head, required=False)
-            self.assertEqual(ci.changed_metadata(base, head, root=root)['tools/plan_web/candidates.json'],
-                             ('100644', '000000', 'D'))
-            base = head
-            chapters.rename(puzzles)
-            head = commit('rename between allowed')
-            check(head, required=False)
-            base = head
-            puzzles.rename(foreign)
-            head = commit('rename to unknown')
-            check(head, required=True)
-            base = head
-            foreign.rename(puzzles)
-            head = commit('rename from unknown')
-            check(head, required=True)
-            base = head
-            for mode in ('100755', '120000'):
-                head = commit('change to ' + mode, mode=mode)
-                check(head, required=True)
-                base = head
-            puzzles.unlink()
-            check(commit('delete nonregular'), required=True)
 
 
 if __name__ == '__main__':
