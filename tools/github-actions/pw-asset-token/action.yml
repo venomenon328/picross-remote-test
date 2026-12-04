@@ -1,0 +1,44 @@
+name: Bound production asset credential
+description: Issue a job-scoped token for the verified external asset repository
+inputs:
+  app-id:
+    description: Configured asset app ID
+    required: true
+  private-key:
+    description: Configured asset app private key
+    required: true
+  contents:
+    description: Contents permission required by this job
+    required: true
+outputs:
+  token:
+    description: Short-lived credential, revoked by the issuing action at job completion
+    value: ${{ steps.issue.outputs.token }}
+runs:
+  using: composite
+  steps:
+    - name: Check work repository, app and requested access
+      shell: bash
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        CONTENTS: ${{ inputs.contents }}
+      run: |
+        test "$GITHUB_REPOSITORY_ID" = 1381196633
+        test "$GITHUB_REF" = refs/heads/main
+        test "$APP_ID" = 6027190
+        test "$CONTENTS" = read || test "$CONTENTS" = write
+    - id: issue
+      uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: venomenon328
+        repositories: picross-production-assets
+        permission-contents: ${{ inputs.contents }}
+        permission-administration: read
+        permission-metadata: read
+    - name: Check installation identity
+      shell: bash
+      env:
+        INSTALLATION_ID: ${{ steps.issue.outputs.installation-id }}
+      run: test "$INSTALLATION_ID" = 188293804

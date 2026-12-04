@@ -78,15 +78,19 @@ jobs:
         with:
           path: ${{ runner.temp }}/p1-toolchain-cache
           key: ${{ runner.os }}-godot-4.7.2-cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4-f298490b8d44d934be425a5a65a51bf15f422428b229a06a6e11d9ffea248011
-      - name: Install image dependency only for selected modules
-        if: steps.plan.outputs.images == 'true'
+      - name: Create the selected module's Python environment
+        if: steps.plan.outputs.images == 'true' || steps.plan.outputs.cryptography == 'true'
         run: |
           python3 -m venv "${{ runner.temp }}/module-env"
-          "${{ runner.temp }}/module-env/bin/pip" install --only-binary=:all: -r tools/puzzle_production/requirements-image.txt
           echo "${{ runner.temp }}/module-env/bin" >> "$GITHUB_PATH"
-      - name: Install pinned cryptography only for selected tools regressions
-        if: steps.plan.outputs.tools == 'true'
-        run: '"${{ runner.temp }}/module-env/bin/pip" install --only-binary=:all: -r tools/production_workspace/requirements-update.txt'
+      - name: Install the pinned image dependency
+        if: steps.plan.outputs.images == 'true'
+        run: |
+          python3 -m pip install --only-binary=:all: -r tools/puzzle_production/requirements-image.txt
+      - name: Install pinned cryptography
+        if: steps.plan.outputs.cryptography == 'true'
+        run: |
+          python3 -m pip install --only-binary=:all: -r tools/production_workspace/requirements-update.txt
       - name: Record sync.server container environment
         if: matrix.part == 'sync.server'
         run: |

@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+from tools.production_workspace import processes
 import tempfile
 import time
 
@@ -190,7 +191,7 @@ class _History:
         self.reads.tick()
         timeout = min(15, max(0.001, self.reads.deadline - time.monotonic()))
         try:
-            process = subprocess.run(["git", "-C", str(self.repository), *arguments],
+            process = processes.run(["git", "-C", str(self.repository), *arguments],
                                      env=self.env, capture_output=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             raise InvalidInput("Cannot read the explicit local background history") from exc
