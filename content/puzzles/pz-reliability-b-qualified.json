@@ -1,0 +1,191 @@
+{
+  "added": {
+    "added_at": "2026-12-04T12:15:20Z",
+    "provenance": {
+      "commit": null,
+      "evidence": null,
+      "kind": "registration",
+      "reason": "Successful first playable registration in the shared transaction.",
+      "reference_time": "2026-12-04T12:15:20Z"
+    }
+  },
+  "background": {
+    "asset": null,
+    "image_revision": 1,
+    "status": "none"
+  },
+  "category_id": "test",
+  "definition": {
+    "bytes": 486,
+    "file": "game/data/content/pz-reliability-b-qualified.json",
+    "sha256": "275e881d29b4d5ebea0a08a925e2430f0ae5c90e127fa5e206337166a224835b"
+  },
+  "difficulty": {
+    "compact_analysis": {
+      "analysis_hash": "76ba9c89c086e1b754388ce6797e2d0507dff130f6ba7891b038020dae85e803",
+      "deduction_complete": true,
+      "line_analysis_complete": true,
+      "line_fixpoint_confirmed": true,
+      "new_singletons": 9,
+      "profiles_hash": "bf9e851ead90cdc75abefc2dcc08d4821e5c60dca9eea4be32358edbf6672cd0",
+      "r4": null,
+      "reason": null,
+      "result_hash": "1cbdcc65f9a62152f397cd47c319892d8be91fdce97aa4e2e571cde9d12b134b",
+      "status": "solved",
+      "structure": {
+        "adjacent_color_changes": 0,
+        "cells": 9,
+        "clue_length_histogram": {
+          "2": 2,
+          "3": 4
+        },
+        "colors": 1,
+        "geometric_slack": 2,
+        "height": 3,
+        "mandatory_gaps": 0,
+        "short_blocks": 2,
+        "total_clue_length": 16,
+        "total_clues": 6,
+        "width": 3
+      },
+      "trace_hash": "07d87baaacb46ffd36d2954718fa24727d8a1df6682014ca0517e3b3efae4dd2",
+      "wave_count": 2
+    },
+    "logic_binding": {
+      "matrix_hash": "f232c2f6a6b358ec80f59fd27735ce0c9cf99cec6507cac19caf8ce0eec5ccb6"
+    },
+    "rating": {
+      "analysis_result_hash": "1cbdcc65f9a62152f397cd47c319892d8be91fdce97aa4e2e571cde9d12b134b",
+      "format": "picross-catalog-sd2-rating-v1",
+      "method": "picross-difficulty-0.4",
+      "method_hash": "5508f0742aa858a6adc31aa621433e68298b915fb0fd6b8d9e74e576ba87caaf",
+      "rating_hash": "5227a03ca942f62c121cdc82602d8f289f5f95d2ae02e3cde61b94cd74917ec3",
+      "result": {
+        "analysis_result_hash": "1cbdcc65f9a62152f397cd47c319892d8be91fdce97aa4e2e571cde9d12b134b",
+        "assessment": {
+          "boundaries": {
+            "distance_lower": null,
+            "distance_upper": [
+              1,
+              1
+            ],
+            "lower": null,
+            "nearest_distance": [
+              1,
+              1
+            ],
+            "upper": [
+              1,
+              1
+            ]
+          },
+          "contributions": {
+            "demand": [
+              0,
+              1
+            ],
+            "search": [
+              0,
+              1
+            ],
+            "workload": [
+              0,
+              1
+            ]
+          },
+          "level": 1,
+          "level_without_workload": 1,
+          "score": [
+            0,
+            1
+          ],
+          "signals": {
+            "context": [
+              0,
+              1
+            ],
+            "fluent": true,
+            "highest_family": "E0",
+            "longest_narrow_run": 0,
+            "narrow_waves": 0,
+            "peak_search": [
+              0,
+              1
+            ],
+            "raw_workload": [
+              0,
+              1
+            ],
+            "spans": 4,
+            "workload_ceiling": 3,
+            "workload_guard": "fluent"
+          },
+          "without_workload": [
+            0,
+            1
+          ]
+        },
+        "confidence": "medium",
+        "estimated_minutes": null,
+        "explanation": "Model estimate from synthetic references; no human calibration or time estimate. Demand, search and bounded workload use independently checked line profiles.",
+        "format": "picross-sd2-rating-v1",
+        "method": "picross-difficulty-0.4",
+        "method_hash": "5508f0742aa858a6adc31aa621433e68298b915fb0fd6b8d9e74e576ba87caaf",
+        "profile_scope": "complete_line",
+        "reason": "complete_line",
+        "status": "rated"
+      },
+      "source": {
+        "bytes": 486,
+        "definition_id": "pz-reliability-b-qualified",
+        "engine_logic_hash": "735113c925c8572886b8a38e374d07e662e6588f5a42636805cb47e6fc1d8583",
+        "kind": "runtime",
+        "production_mode": "unknown",
+        "runtime_revision": 1,
+        "sha256": "275e881d29b4d5ebea0a08a925e2430f0ae5c90e127fa5e206337166a224835b"
+      }
+    },
+    "rating_revision": 1
+  },
+  "format": "picross-puzzle-record-v1",
+  "id": "pz-reliability-b-qualified",
+  "mode": "mono",
+  "name": "Synthetic",
+  "reveal": {
+    "asset": {
+      "bytes": 94,
+      "file": "game/art/content/pz-reliability-b-qualified.png",
+      "sha256": "0c4be7f44b7884bdeb89c720c622d6fbcb47e02a5a0dec3804cf6f249e8ffc7a"
+    },
+    "catalog": {
+      "generator": "picross-catalog-reveal-1",
+      "profiles": [
+        {
+          "asset": {
+            "bytes": 93,
+            "file": "game/art/catalog/pz-reliability-b-qualified-ui100.png",
+            "sha256": "cf621ceecf448cef4a392d72edae7f72cabde5f111808fb4e41d4d234a867a68"
+          },
+          "height": 12,
+          "profile": "catalog-ui100-v1",
+          "width": 12
+        },
+        {
+          "asset": {
+            "bytes": 93,
+            "file": "game/art/catalog/pz-reliability-b-qualified-ui125.png",
+            "sha256": "cf621ceecf448cef4a392d72edae7f72cabde5f111808fb4e41d4d234a867a68"
+          },
+          "height": 12,
+          "profile": "catalog-ui125-v1",
+          "width": 12
+        }
+      ],
+      "source_height": 12,
+      "source_width": 12
+    },
+    "image_revision": 1
+  },
+  "save_slot": "pz-reliability-b-qualified",
+  "visible": true
+}
