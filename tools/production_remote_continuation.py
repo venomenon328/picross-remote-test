@@ -355,6 +355,8 @@ def main():
         trigger = event['workflow_run']
         require(event['action'] == 'completed' and event['repository']['full_name'] == publisher.REPO
                 and event['repository']['id'] == reader.REPOSITORIES[publisher.REPO]
+                and all(row['full_name'] == publisher.REPO and row['id'] == reader.REPOSITORIES[publisher.REPO]
+                        for row in (trigger['repository'], trigger['head_repository']))
                 and trigger['path'] == '.github/workflows/work-growth.yml' and trigger['event'] == 'push'
                 and trigger['conclusion'] == 'success', 'Unexpected continuation trigger')
         directory = root / 'pw-continuation'

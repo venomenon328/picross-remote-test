@@ -68,8 +68,10 @@ def execution_binding(req, ref, commit, invocation, basis):
     origin = req['main']
     require(req['tools'] == origin and all(isinstance(s, str) and SHA.fullmatch(s)
             for s in (origin, invocation['execution'], basis, commit)), 'Invalid execution revision')
-    require(JOB.fullmatch(req['job']) and re.fullmatch('refs/heads/work-prod-control/remote/' +
-            re.escape(req['job']) + '/[0-9a-f]{64}', ref), 'Invalid execution ref')
+    prefix = 'refs/heads/work-prod-control/remote/' + req['job'] + '/'
+    require(JOB.fullmatch(req['job']) and ref in {prefix + digest({'request': req, 'mode': mode})
+            for mode in ('preflight', 'execute')} and invocation.get('ref', ref) == ref
+            and invocation.get('commit', commit) == commit, 'Invalid execution ref or commit')
     keys = ('repository_id', 'trigger', 'trigger_attempt', 'worker', 'worker_attempt')
     require(all(type(invocation[k]) is int and 0 < invocation[k] < 2**53 for k in keys)
             and invocation['repository_id'] == REPOSITORIES[req['repository']], 'Different execution identity')
@@ -337,7 +339,7 @@ def recovery_predecessor(req, prior, originals):
         result = dict(execution_binding=proof, request=digest(origin), work=work['sha'], head=product['sha'],
                       request_ref='work-prod-control/remote/' + req['job'] + '/' + digest(envelope),
                       published_record_sha256=req['record_sha256'])
-        connector_workflow(origin, result, invocation['sha'], evidence, REPOSITORIES[req['repository']])
+        connector_workflow(origin, result, invocation['sha'], evidence, REPOSITORIES[req['repository']], recovering=True)
     require(marker_id == digest(origin) and (
         original_request == options['origin_request'] and work['message'] == product['message']
         or original_request is None and parent == origin['expected']),
@@ -552,7 +554,7 @@ def worker_log_row(log, steps, name, field, *, original=False):
     return rows[0]
 
 
-def connector_workflow(req, result, request_sha, evidence, repository_id, *, collection=None):
+def connector_workflow(req, result, request_sha, evidence, repository_id, *, collection=None, recovering=False):
     """Use the active workflow checked by the published generation's Step 5 worker."""
     repository, main = req['repository'], req['main']
     request_ref = result['request_ref']
@@ -607,7 +609,9 @@ def connector_workflow(req, result, request_sha, evidence, repository_id, *, col
     require(matching_fields(published, {**binding, 'tools': tool, 'operation': req['operation'],
                 'head': result['head'], 'work': result['work'],
                 'published_record_sha256': result['published_record_sha256']})
-            and published['status'] in ('pr-ready', 'pr-bound'), 'Different Step 5 publication result')
+            and (published['status'] in ('pr-ready', 'pr-bound') or recovering and proof
+                 and published['status'] == 'recovery-required' and published['product_parent'] == proof['basis']),
+            'Different Step 5 publication result')
     return checked['package_ci']
 
 def gate(req, pr, run=None, jobs=(), *, merge_commit=None, strict=False, basis=None):

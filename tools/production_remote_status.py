@@ -147,7 +147,7 @@ def job_evidence(get, worker):
             if msg.startswith('PW-Execution: '):
                 item = exact_keys(json.loads(msg.removeprefix('PW-Execution: ')), {'phase', 'binding'})
                 require(item['phase'] in ('request', 'preflight', 'publication', 'inspect-stage', 'inspect-verify',
-                                          'inspect-ack', 'continuation'), 'Unknown worker phase')
+                                          'inspect-ack', 'continuation', 'acknowledgment'), 'Unknown worker phase')
                 results[job['name']].setdefault('executions', []).append(item)
             if msg.startswith(remote.INVOCATION_MARKER):
                 invocations.append(json.loads(msg.removeprefix(remote.INVOCATION_MARKER)))

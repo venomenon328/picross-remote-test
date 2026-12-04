@@ -356,7 +356,10 @@ def _execute(root, req, auth, token, *, diagnose, recover_delivery, check_invoca
             result['execution_binding'] = execution.proof()
         if op == 'recover-step5':
             from .production_recovery import execute
-            return {**result, **execute(root, req, report, auth, check_source)}
+            recovered = execute(root, req, report, auth, check_source)
+            if execution and recovered.get('published_record_sha256'):
+                result['execution_binding'] = execution.record('publication', report['main'])
+            return {**result, **recovered}
         if op == 'status':
             pr = pw.api('pulls/' + str(req['pr']))
             marker = prs.pr_owner(req)
@@ -727,6 +730,27 @@ def verify_request(root, name, source, main):
     return verify_live_request(root, ref, source, main, value)
 
 
+def confirm_worker_result(root, req, result, execution):
+    basis = execution.check()
+    if 'published_record_sha256' in result:
+        head = result['work']
+        raw = pw.remote_record(head, req['job'])
+        require(io.checksum(raw) == result['published_record_sha256'], 'Different published record at acknowledgment')
+        pw.verify_published_assets(root, req['job'], req['expected'], head, raw)
+        product = result.get('head')
+        if product:
+            require(git.remote_head(root, 'refs/heads/' + prs.product_branch(req['job'])) == product
+                    and pw.bound_record(raw, req['job'])['integration']['commit'] == product,
+                    'Product pair changed before acknowledgment')
+            if result['status'] in ('pr-ready', 'pr-bound') and result['main'] != basis:
+                result.update(status='recovery-required', product_parent=result['main'],
+                              next='Use recover-step5 with the confirmed pair and original request commit.')
+    elif req['operation'] != 'retire':
+        observed = git.remote_head(root, 'refs/heads/content/pw/' + req['job'])
+        require(observed == result.get('work_head', req['expected']), 'Work changed before acknowledgment')
+    execution.record('acknowledgment', basis)
+
+
 def public_id(value):
     return integer(value, 1, 2**53 - 1, 'public Actions identity')
 
@@ -870,7 +894,7 @@ def main():
                         outputs(values)
                         result['next'] = 'Publication confirmed. Verify delivery in this run or rerun the bound request.'
                     else:
-                        check_invocation()
+                        confirm_worker_result(root, req, result, execution)
                         pw.delete_ref(TOOLS, ref, source)
                         result['request_ref_removed'] = True
                         if (mode == 'execute' and (req['operation'] == 'recover-step5'

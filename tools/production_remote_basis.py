@@ -114,9 +114,9 @@ class History:
 
     def runtime(self, commit):
         directory = self.member(commit, puzzle_record.DIRECTORY)
-        require(directory and directory[0] == '040000', 'Missing puzzle record inventory')
+        require(directory is None or directory[0] == '040000', 'Invalid puzzle record inventory')
         ids = set()
-        for name, (mode, _) in self.tree(directory[1]).items():
+        for name, (mode, _) in self.tree(directory and directory[1]).items():
             identifier = name.removesuffix('.json')
             require(mode == '100644' and puzzle_record.path(identifier) == puzzle_record.DIRECTORY + '/' + name,
                     'Invalid puzzle record inventory: ' + name)
@@ -131,29 +131,10 @@ class History:
         if planning:
             classes.add('planning')
         paths -= planning
+        carried_plan = plans.PLAN_PATH in paths
         paths.discard(plans.PLAN_PATH)
-        if plans.RUNTIME in paths or any(p.startswith('content/puzzles/') for p in paths):
-            old_catalog, old = self.runtime(before)
-            catalog, new = self.runtime(after)
-            rows = {r['id']: r for r in new['entries']}
-            previous = {r['id']: r for r in old['entries']}
-            require(old_catalog == catalog and all(rows.get(k) == v for k, v in previous.items()),
-                    'Existing runtime entry or category changed: ' + plans.RUNTIME)
-            for identifier in sorted(rows.keys() - previous.keys()):
-                row = rows[identifier]
-                require(identifier != req['job'] and row['save_slot'] == identifier
-                        and row['definition'] == 'data/content/' + identifier + '.json'
-                        and row['reveal'] in ('art/content/' + identifier + '.png', 'art/content/' + identifier + '.svg'),
-                        'Foreign integration collides with reserved identity or path: ' + identifier)
-                delivery = puzzle_catalog.delivery(lambda name, limit, missing=False:
-                    self.read(after, name, limit, missing), identifier, catalog, row)
-                added = {p for p, ref in delivery['files'].items() if ref is not None}
-                require(added <= paths and all(self.member(before, p) is None for p in added),
-                        'Incomplete or occupied foreign delivery: ' + identifier)
-                paths -= added
-                classes.add('foreign-integration')
-            require('foreign-integration' in classes, 'Unexplained runtime edit: ' + plans.RUNTIME)
-            paths.discard(plans.RUNTIME)
+        if plans.RUNTIME in paths or any(p.startswith(('content/puzzles/', 'game/')) for p in paths):
+            classes.update(self.foreign_products(before, after, req['job'], paths))
         if current.INDEX in paths:
             def index(oid):
                 return {r['record']: r for r in authoring_builder.index_value(
@@ -175,7 +156,52 @@ class History:
                     record = current.validate(io.json_bytes(raw, current.LIMIT))
                     require(record['puzzle_id'] == match[1], 'Foreign authoring record at ' + path)
             classes.add('foreign-authoring')
+        require(not carried_plan or classes, 'Unaccompanied package plan: ' + plans.PLAN_PATH)
         return classes
+
+    def foreign_products(self, before, after, own_job, paths):
+        old_catalog, old = self.runtime(before)
+        catalog, new = self.runtime(after)
+        require(old_catalog == catalog, 'Changed categories: ' + plans.RUNTIME)
+        old_rows = {r['id']: r for r in old['entries']}
+        new_rows = {r['id']: r for r in new['entries']}
+        qualified = set()
+        for identifier in old_rows.keys() | new_rows.keys():
+            old_row, new_row = old_rows.get(identifier), new_rows.get(identifier)
+            names = {puzzle_record.path(identifier), 'game/data/content/' + identifier + '.json'}
+            for directory, suffixes in (('content', ('.png', '.svg', '.txt')),
+                                        ('backgrounds', ('.png', '.txt')), ('catalog', ('-ui100.png', '-ui125.png'))):
+                names.update('game/art/' + directory + '/' + identifier + suffix for suffix in suffixes)
+            touched = names & paths
+            if old_row == new_row and not touched:
+                continue
+            require(identifier != own_job and touched, 'Foreign integration collides with reserved identity or path: ' + identifier)
+            deliveries = []
+            for commit, row in ((before, old_row), (after, new_row)):
+                if row is None:
+                    deliveries.append(set())
+                    continue
+                require(row['key'] == row['save_slot'] == identifier and
+                        row['definition'] == 'data/content/' + identifier + '.json' and
+                        row['reveal'] in ('art/content/' + identifier + '.png', 'art/content/' + identifier + '.svg'),
+                        'Unexpected foreign delivery paths: ' + identifier)
+                def read(name, limit, missing=False):
+                    return self.read(commit, name, limit, missing)
+                delivery = puzzle_catalog.delivery(read, identifier, catalog, row)
+                files = {path for path, ref in delivery['files'].items() if ref is not None}
+                require(files <= names, 'Noncanonical foreign delivery: ' + identifier)
+                deliveries.append(files)
+            previous, following = deliveries
+            require(touched <= previous | following and (previous ^ following) <= touched and
+                    all(self.member(before, p) is None for p in following - previous) and
+                    all(self.member(after, p) is None for p in previous - following),
+                    'Incomplete or occupied foreign delivery: ' + identifier)
+            qualified.update(touched)
+        if plans.RUNTIME in paths:
+            require(qualified and old_rows != new_rows, 'Unexplained runtime edit: ' + plans.RUNTIME)
+            paths.remove(plans.RUNTIME)
+        paths.difference_update(qualified)
+        return {'foreign-integration'} if qualified else set()
 
     def check_product_parent(self, req, parent, basis):
         protected = self.request_paths(req)

@@ -72,8 +72,10 @@ def request(endpoint, method, *, value=None, data=None, upload=False, origin=Non
     try:
         with github_rest.open_api(url, headers, timeout=io_timeout(90 if upload else 15), token=token,
                                   data=data, method=method, upload=upload, **({'origin': origin} if origin else {})) as response:
-            raw = response.read(4 * MIB + 1)
-        require(len(raw) <= 4 * MIB, 'GitHub response exceeds the publisher byte limit')
+            # A Git blob JSON envelope can contain a base64-encoded 32 MiB puzzle original.
+            limit = 48 * MIB if method == 'GET' and re.fullmatch(r'git/blobs/[a-f0-9]{40}', endpoint) else 4 * MIB
+            raw = response.read(limit + 1)
+        require(len(raw) <= limit, 'GitHub response exceeds the publisher byte limit')
         try:
             return json.loads(raw) if raw.strip() else None
         except ValueError:

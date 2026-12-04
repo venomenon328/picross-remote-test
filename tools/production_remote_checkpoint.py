@@ -65,6 +65,17 @@ class Checkpoint:
             download_uploaded(row['id'], archive, size=row['size_in_bytes'])
             require(io.file_hash(self.root, archive.name, row['size_in_bytes']) == row['digest'][7:],
                     'Timeout archive digest differs')
+            if self.execution:
+                from .production_remote_status import pages
+                job_id = worker['id']
+                require(worker['check_run_url'] == f'https://api.github.com/repos/{pw.REPO}/check-runs/{job_id}',
+                        'Different checkpoint check run')
+                notes = pages(pw.api, f'check-runs/{job_id}/annotations')
+                prefix = 'PW-Execution: '
+                phases = [io.json_bytes(note['message'][len(prefix):].encode(), 4096)
+                          for note in notes if note['message'].startswith(prefix)]
+                ctx['publication_proofs'] = [phase['binding'] for phase in phases if phase['phase'] == 'publication']
+                require(ctx['publication_proofs'], 'No independently observed checkpoint publication phase')
             return archive, ctx
         return None
 
@@ -133,6 +144,8 @@ class Checkpoint:
 
     def restore(self, source, data, paths, hydrated):
         archive, ctx = source
+        ctx = dict(ctx)
+        proofs = ctx.pop('publication_proofs', []) if self.execution else []
         req, job = self.req, self.req['job']
         expected_context = self.context(ctx['attempt'])
         if self.execution:
@@ -160,7 +173,8 @@ class Checkpoint:
                 proof = meta['context']['execution_binding']
                 basis = proof['basis']
                 inv = {**self.execution.invocation, 'worker_attempt': ctx['attempt']}
-                require(proof == execution_binding(req, inv['ref'], inv['commit'], inv, basis), 'Foreign checkpoint execution')
+                require(proof in proofs and proof == execution_binding(req, inv['ref'], inv['commit'], inv, basis),
+                        'Foreign checkpoint execution')
                 protected = {r['file'] for r in current.references(before)} | {current.path(job)}
                 self.execution.history.compatible(req, inv['execution'], basis, protected)
                 self.execution.history.introduced(basis, self.execution.check())
