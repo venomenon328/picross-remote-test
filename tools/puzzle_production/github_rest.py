@@ -10,8 +10,6 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from tools import work_refs
-from tools.app_products import PW
 from tools.work_refs import REPOSITORY
 API = 'https://api.github.com/repos/' + REPOSITORY
 TOKEN_NAMES = ('GH_TOKEN', 'GITHUB_TOKEN')
@@ -59,16 +57,6 @@ def use_publisher_token(token):
         yield
     finally:
         _publisher_token.reset(scope)
-
-
-def asset_metadata_token(origin):
-    if origin != work_refs.external_assets():
-        raise ValueError('Unbound asset metadata reader')
-    if publisher_token():
-        return work_refs.asset_credential(origin)
-    # The installed reader snapshots the selected local environment credential
-    # at startup. Actions never borrows a work/workspace token for this role.
-    return None if os.environ.get('GITHUB_ACTIONS') == 'true' else _workspace_token
 
 
 def publisher_environment_token():
@@ -152,30 +140,18 @@ def transport_errors(*, api=False, authenticated=False):
 
 @contextmanager
 def open_api(url, headers, *, timeout, use_workspace_token=True, token=None,
-             method='GET', data=None, upload=False, redirect=None, origin=None, app_update=False):
+             method='GET', data=None, upload=False, redirect=None):
     parsed = urlsplit(url)
-    if origin is not None and origin != work_refs.external_assets():
-        raise ValueError('Unbound GitHub asset role')
-    repo_path = '/repos/' + (origin.repository if origin else REPOSITORY)
-    if app_update:
-        repo_path = '/repos/' + PW.distribution.repository
-        route = parsed.path.removeprefix(repo_path)
-        allowed = (route == '' and not parsed.query or
-                   route == '/releases' and re.fullmatch(r'(?:per_page=100&)?page=[1-4]', parsed.query) or
-                   re.fullmatch(r'/git/ref/tags/pw-v0\.1\.(?:0|[1-9][0-9]*)', route) and not parsed.query)
-        if not (allowed and method == 'GET' and data is None and not upload and redirect is None
-                and origin is None and token is None):
-            raise ValueError('Unexpected PW update metadata route')
+    repo_path = '/repos/' + REPOSITORY
     host = 'uploads.github.com' if upload else 'api.github.com'
     if upload and (method != 'POST' or not re.fullmatch(repo_path + r'/releases/[1-9][0-9]*/assets', parsed.path)):
         raise ValueError('Unexpected GitHub upload URL')
     if (parsed.scheme != 'https' or parsed.netloc != host or parsed.fragment or
-            any(part in ('.', '..') for part in parsed.path.split('/')) or '%' in parsed.path and origin is not None or
             (parsed.path != repo_path and not parsed.path.startswith(repo_path + '/')) or
             re.search(r'[\s\x00-\x1f\x7f\\]', url)):
         raise ValueError('Unexpected GitHub API URL')
-    if origin is None and token is None and use_workspace_token:
-        token = _workspace_token if app_update else publisher_token() or _workspace_token
+    if token is None and use_workspace_token:
+        token = publisher_token() or _workspace_token
     request = Request(url, headers=headers, method=method, data=data)
     if token:
         if not re.fullmatch(r'[A-Za-z0-9._~+/\-]+=*', token):
@@ -185,64 +161,3 @@ def open_api(url, headers, *, timeout, use_workspace_token=True, token=None,
     with transport_errors(api=True, authenticated=bool(token)):
         with build_opener(ProxyHandler({}), redirect or NoRedirect()).open(request, timeout=timeout) as response:
             yield response
-
-
-def require_free_release_tag(repository, identity, tag):
-    """Exact authenticated lookup includes drafts with a pending tag and no Git ref."""
-    owner, name = repository.split('/')
-    reply = _graph("""query($owner:String!, $name:String!, $tag:String!){
-        repository(owner:$owner, name:$name){
-          databaseId nameWithOwner viewerPermission release(tagName:$tag){tagName isDraft}
-        }}""", dict(owner=owner, name=name, tag=tag))
-    repo = reply.get('data', {}).get('repository') or {}
-    if (reply.get('errors') or repo.get('databaseId') != identity or repo.get('nameWithOwner') != repository
-            or repo.get('viewerPermission') not in ('WRITE', 'MAINTAIN', 'ADMIN') or 'release' not in repo):
-        raise ValueError('Legacy release visibility not confirmed')
-    if repo['release'] is not None:
-        raise ValueError('Legacy work release occupies the production name')
-
-
-def ready_for_review(node_id):
-    """The one graph mutation needed by the bound PR writer."""
-    if not isinstance(node_id, str) or not re.fullmatch(r'[A-Za-z0-9_=-]{1,200}', node_id):
-        raise ValueError('Ungültige Produkt-PR-Kennung.')
-    query = 'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}'
-    return _graph(query, {'id': node_id})
-
-
-def pull_gate(node_id):
-    return _graph("""query($id:ID!){node(id:$id){... on PullRequest{
-        id number baseRefName baseRefOid headRefOid repository{nameWithOwner}
-        mergeable mergeStateStatus reviewDecision
-        baseRef{branchProtectionRule{id}}
-    }}}""", {'id': node_id})
-
-
-def review_threads(node_id, cursor):
-    return _graph("""query($id:ID!, $after:String){node(id:$id){... on PullRequest{
-        id baseRefOid headRefOid reviewThreads(first:100,after:$after){
-          nodes{isResolved} pageInfo{hasNextPage endCursor}
-        }
-    }}}""", {'id': node_id, 'after': cursor})
-
-
-def viewer_login():
-    reply = _graph('query{viewer{login}}', {})
-    if reply.get('errors') or not reply.get('data', {}).get('viewer', {}).get('login'):
-        raise Failure('auth', 'Eigene GitHub-Kommentaridentität fehlt.')
-    return reply['data']['viewer']['login']
-
-
-def _graph(query, variables):
-    token = publisher_token()
-    if not token:
-        raise Failure('auth', 'Publisheranmeldung fehlt.')
-    data = json.dumps({'query': query, 'variables': variables}).encode()
-    request = Request('https://api.github.com/graphql', data=data, headers={'Content-Type': 'application/json'})
-    request.add_unredirected_header('Authorization', 'Bearer ' + token)
-    with transport_errors(api=True, authenticated=True):
-        with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=15) as response:
-            raw = response.read(65537)
-    if len(raw) > 65536:
-        raise ValueError('Unerwartete Antwort zur PR-Freigabe.')
-    return json.loads(raw)

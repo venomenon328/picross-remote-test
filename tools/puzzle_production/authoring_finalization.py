@@ -372,10 +372,9 @@ def finalize_background(request, source_root, output_root, *, history_repo=None)
             revision = io.safe(output, directory)
             ap.require(revision.is_dir(), "Existing authoring revision is missing")
             gitdir = builder.git_root(output) if repository else None
-            lock = (builder.authoring_writer(output, [directory.split("/")[-2]], wait=False) if repository else
-                    builder.writer(output / ".authoring-builder.lock"))
+            lock = gitdir / "authoring-builder.lock" if repository else output / ".authoring-builder.lock"
             try:
-                with lock:
+                with builder.writer(lock):
                     reads = _Reads(source=source, output=output)
                     if repository:
                         index = builder.index_value(reads.read("output", builder.INDEX, 8 * 1024 * 1024))

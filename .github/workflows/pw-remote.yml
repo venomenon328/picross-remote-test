@@ -24,7 +24,6 @@ jobs:
       pull-requests: read
     outputs:
       route: ${{ steps.route.outputs.route }}
-      external: ${{ steps.role.outputs.external }}
       mode: ${{ steps.route.outputs.mode }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
@@ -34,23 +33,9 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: tools
-      - name: Resolve asset role from the request's verified predecessor
-        id: role
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -B -m tools.production_remote asset-role --root "$RUNNER_TEMP" --auth GH_TOKEN
-      - name: Authorize the bound asset repository
-        if: steps.role.outputs.external == 'true'
-        id: asset
-        uses: ./tools/github-actions/pw-asset-token
-        with:
-          app-id: ${{ vars.PW_ASSET_APP_ID }}
-          private-key: ${{ secrets.PW_ASSET_APP_PRIVATE_KEY }}
-          contents: read
       - name: Verify request and current sources
         id: route
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -B -m tools.production_remote route --root "$RUNNER_TEMP" --auth GH_TOKEN
       - name: Load pinned drawing resources for cell and clue inspection
@@ -72,8 +57,6 @@ jobs:
             /game/art/cells/fill-medium.png*
             /game/art/book/PlexSans.ttf
             /game/art/drawing/DelightCoffee-Regular.ttf
-            /game/art/drawing/balsamiq-sans/BalsamiqSans-Regular.ttf
-            /game/art/drawing/patrick-hand/PatrickHand-Regular.ttf
       - name: Restore exactly the pinned editor archive
         if: steps.route.outputs.editor_key != ''
         id: editor
@@ -84,14 +67,13 @@ jobs:
       - name: Stage only requested originals and views
         if: steps.route.outputs.artifact != ''
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PW_EDITOR_CACHE: ${{ steps.route.outputs.editor_key != '' && format('{0}/pw-editor.zip', runner.temp) || '' }}
         run: |
           python=python3
           if [ "${{ steps.route.outputs.images }}" = true ]; then
-            env -u PW_ASSET_TOKEN -u GH_TOKEN python3 -m venv "$RUNNER_TEMP/pw-read"
-            env -u PW_ASSET_TOKEN -u GH_TOKEN "$RUNNER_TEMP/pw-read/bin/pip" install --only-binary=:all: -r tools/puzzle_production/requirements-image.txt
+            python3 -m venv "$RUNNER_TEMP/pw-read"
+            "$RUNNER_TEMP/pw-read/bin/pip" install --only-binary=:all: -r tools/puzzle_production/requirements-image.txt
             python="$RUNNER_TEMP/pw-read/bin/python"
           fi
           "$python" -B -m tools.production_remote inspect-stage --root "$RUNNER_TEMP" --auth GH_TOKEN
@@ -114,18 +96,16 @@ jobs:
       - name: Read back the actual uploaded archive
         if: steps.route.outputs.artifact != ''
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PW_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           PW_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: python3 -B -m tools.production_remote inspect-verify --root "$RUNNER_TEMP" --auth GH_TOKEN
   acknowledge:
-    needs: [request, result, continuation]
+    needs: [request, result]
     if: >-
       always() && !cancelled() &&
       ((needs.request.result == 'success' && needs.request.outputs.route == 'read') ||
-       needs.result.result == 'success' ||
-       (needs.request.outputs.route == 'continue' && needs.continuation.result == 'success'))
+       needs.result.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -137,35 +117,17 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: tools
-      - name: Authorize the bound asset repository
-        if: needs.request.outputs.external == 'true'
-        id: asset
-        uses: ./tools/github-actions/pw-asset-token
-        with:
-          app-id: ${{ vars.PW_ASSET_APP_ID }}
-          private-key: ${{ secrets.PW_ASSET_APP_PRIVATE_KEY }}
-          contents: read
       - name: Confirm current delivery and acknowledge only the request ref
-        if: needs.request.outputs.route != 'continue'
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PW_ARTIFACT_ID: ${{ needs.result.outputs.artifact_id || needs.request.outputs.artifact_id }}
           PW_ARTIFACT_DIGEST: ${{ needs.result.outputs.artifact_digest || needs.request.outputs.artifact_digest }}
         run: python3 -B -m tools.production_remote inspect-ack --root "$RUNNER_TEMP" --auth GH_TOKEN
-      - name: Acknowledge only the verified read-only continuation request
-        if: needs.request.outputs.route == 'continue'
-        env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
-          GH_TOKEN: ${{ github.token }}
-          PW_COLLECTION_ROUTE: continue
-        run: python3 -B -m tools.production_remote_continuation ack --root "$RUNNER_TEMP"
   worker:
     needs: request
     if: needs.request.outputs.route == 'write'
     outputs:
       deliver: ${{ steps.work.outputs.deliver }}
-      continuation: ${{ steps.work.outputs.continuation }}
       editor_key: ${{ steps.work.outputs.editor_key }}
     runs-on: ubuntu-24.04
     permissions:
@@ -190,14 +152,6 @@ jobs:
             /content/difficulty-method.json
             /content/categories.json
             /docs/difficulty/
-      - name: Authorize the bound asset repository
-        if: needs.request.outputs.external == 'true'
-        id: asset
-        uses: ./tools/github-actions/pw-asset-token
-        with:
-          app-id: ${{ vars.PW_ASSET_APP_ID }}
-          private-key: ${{ secrets.PW_ASSET_APP_PRIVATE_KEY }}
-          contents: write
       - name: Select configured repository installation
         if: vars.PW_REMOTE_APP_ID != ''
         id: installation
@@ -212,7 +166,6 @@ jobs:
       - name: Read capabilities and trigger before image setup
         id: gate
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ steps.installation.outputs.token || github.token }}
         run: python3 -B -m tools.production_remote worker-preflight --root "$RUNNER_TEMP" --auth GH_TOKEN
       - name: Install trusted image dependencies
@@ -224,31 +177,11 @@ jobs:
       - name: Execute and acknowledge bound operation
         id: work
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ steps.installation.outputs.token || github.token }}
           PW_REMOTE_AUTH_KIND: ${{ steps.installation.outputs.token && 'installation' || 'workflow-token' }}
         run: python3 -B -m tools.production_remote worker --root "$RUNNER_TEMP" --auth GH_TOKEN
-      - name: Retain checked draft after acquisition timeout
-        id: retain
-        if: steps.work.outputs.checkpoint != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ${{ steps.work.outputs.checkpoint }}
-          path: ${{ runner.temp }}/pw-timeout-output/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-      - name: Pause until the bound worker is retried
-        if: "!cancelled() && steps.work.outputs.timeout_required == 'true'"
-        run: |
-          if [ "${{ steps.retain.outcome }}" = success ]; then
-            echo 'Draft gesichert. Nach Freigabe innerhalb eines Tages die fehlgeschlagenen Jobs dieses Laufs erneut ausführen.'
-          else
-            echo 'Draft-Sicherung unbestätigt. Request erhalten und ursprünglichen Lauf prüfen.'
-          fi
-          exit 1
   result:
-    needs: [request, worker]
+    needs: worker
     if: needs.worker.outputs.deliver == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -283,16 +216,6 @@ jobs:
             /game/art/cells/fill-medium.png*
             /game/art/book/PlexSans.ttf
             /game/art/drawing/DelightCoffee-Regular.ttf
-            /game/art/drawing/balsamiq-sans/BalsamiqSans-Regular.ttf
-            /game/art/drawing/patrick-hand/PatrickHand-Regular.ttf
-      - name: Authorize the bound asset repository
-        if: needs.request.outputs.external == 'true'
-        id: asset
-        uses: ./tools/github-actions/pw-asset-token
-        with:
-          app-id: ${{ vars.PW_ASSET_APP_ID }}
-          private-key: ${{ secrets.PW_ASSET_APP_PRIVATE_KEY }}
-          contents: read
       - name: Restore exactly the pinned editor archive
         if: needs.worker.outputs.editor_key != ''
         id: editor
@@ -303,14 +226,13 @@ jobs:
       - name: Stage explicitly requested results
         id: stage
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PW_EDITOR_CACHE: ${{ needs.worker.outputs.editor_key != '' && format('{0}/pw-editor.zip', runner.temp) || '' }}
         run: |
           python=python3
           if [ -n "$PW_EDITOR_CACHE" ]; then
-            env -u PW_ASSET_TOKEN -u GH_TOKEN python3 -m venv "$RUNNER_TEMP/pw-read"
-            env -u PW_ASSET_TOKEN -u GH_TOKEN "$RUNNER_TEMP/pw-read/bin/pip" install --only-binary=:all: -r tools/puzzle_production/requirements-image.txt
+            python3 -m venv "$RUNNER_TEMP/pw-read"
+            "$RUNNER_TEMP/pw-read/bin/pip" install --only-binary=:all: -r tools/puzzle_production/requirements-image.txt
             python="$RUNNER_TEMP/pw-read/bin/python"
           fi
           "$python" -B -m tools.production_remote inspect-stage --root "$RUNNER_TEMP" --auth GH_TOKEN
@@ -331,61 +253,7 @@ jobs:
           compression-level: 0
       - name: Read back the actual uploaded archive
         env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PW_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           PW_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: python3 -B -m tools.production_remote inspect-verify --root "$RUNNER_TEMP" --auth GH_TOKEN
-  continuation:
-    needs: [request, worker]
-    if: >-
-      always() && !cancelled() && needs.request.result == 'success' &&
-      (needs.request.outputs.route == 'continue' ||
-       (needs.worker.result == 'success' && needs.worker.outputs.continuation == 'true'))
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: tools
-      - name: Authorize the bound asset repository
-        if: needs.request.outputs.external == 'true'
-        id: asset
-        uses: ./tools/github-actions/pw-asset-token
-        with:
-          app-id: ${{ vars.PW_ASSET_APP_ID }}
-          private-key: ${{ secrets.PW_ASSET_APP_PRIVATE_KEY }}
-          contents: read
-      - name: Collect bound PR and CI originals
-        id: stage
-        env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
-          GH_TOKEN: ${{ github.token }}
-          PW_COLLECTION_ROUTE: ${{ needs.request.outputs.route }}
-        run: python3 -B -m tools.production_remote_continuation stage --root "$RUNNER_TEMP"
-      - name: Deliver the offline continuation
-        id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ${{ steps.stage.outputs.artifact }}
-          path: ${{ runner.temp }}/pw-continuation/
-          if-no-files-found: error
-          retention-days: 1
-      - name: Download and verify the uploaded continuation
-        env:
-          PW_ASSET_TOKEN: ${{ steps.asset.outputs.token }}
-          GH_TOKEN: ${{ github.token }}
-          PW_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          PW_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
-        run: python3 -B -m tools.production_remote_continuation verify --root "$RUNNER_TEMP"
-      - name: Remove staged continuation originals
-        if: always()
-        run: |
-          rm -f -- "$RUNNER_TEMP/pw-continuation/manifest.json" \
-            "$RUNNER_TEMP/pw-continuation/originals.json" "$RUNNER_TEMP/pw-continuation/production_remote_reader.py"
-          if [ -d "$RUNNER_TEMP/pw-continuation" ]; then rmdir "$RUNNER_TEMP/pw-continuation"; fi
