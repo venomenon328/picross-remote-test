@@ -12,13 +12,14 @@ from .puzzle_production import catalog_io as io, current_authoring as current, g
 from .puzzle_production.authoring_package import require
 
 
-def bound(root, req, *, publication=None, basis=None):
+def bound(root, req, *, publication=None, execution=None):
+    basis = execution.basis if execution else req['main']
     job = req['job']
     info = pw.api('')
     require(info['full_name'] == pw.REPO == req['repository'] and info['id'] == delivery.REPOSITORIES[pw.REPO],
             'Different repository identity')
     work = req['expected'] if publication is None else publication['commit']['sha']
-    require(publish_git.remote_head(root, 'refs/heads/main') == (basis or req['main'])
+    require(publish_git.remote_head(root, 'refs/heads/main') == basis
             and publish_git.remote_head(root, 'refs/heads/content/pw/' + job) == work, 'Stale main or job')
     raw = pw.remote_record(work, job)
     require(raw == publication['record'] if publication else io.checksum(raw) == req['record_sha256'], 'Stale record')
@@ -35,13 +36,13 @@ def bound(root, req, *, publication=None, basis=None):
             and release['target_commitish'] == binding['anchor']
             and pw.asset_head(root, 'refs/tags/' + tag, origin) == binding['anchor'], 'Different release generation')
     if req['operation'] == 'inspect-product':
-        from .production_remote import owner
+        from .production_remote import owner, verified_parent
         product = req['product']
-        owner_id = owner(product, parent=req['main'])
+        owner_id = owner(product, parent=verified_parent(req, product, execution))
         require(record['state'] == 'registered' and record['integration']['commit'] == product
                 and owner(req['expected']) == owner_id and publish_git.remote_head(
             root, 'refs/heads/' + prs.product_branch(job)) == product, 'Different product or work owner')
-        prs.associated(req, pw.api('pulls/' + str(req['pr'])), product, prs.pr_owner(req))
+        prs.associated(req, pw.api('pulls/' + str(req['pr'])), product, prs.pr_owner(req), basis=basis)
     for spec in delivery.sources(req, record):
         ref = spec['source']
         if 'asset' in ref:
@@ -258,13 +259,13 @@ def process(action, root, req, mode, ref, source, check, *, execution=None):
         execution.history.introduced(saved['basis'], execution.basis)
         proof = saved
     ctx = github_context(req, source, successor, execution=proof)
-    published_raw, record, release = bound(root, req, publication=result, basis=execution.basis if execution else None)
+    published_raw, record, release = bound(root, req, publication=result, execution=execution)
     raw = raw if result else published_raw
     def recheck():
         check()
         if result:
             require(result_publication(root, req) == (raw, successor, result), 'Published result changed during delivery')
-        bound(root, req, publication=result, basis=execution.basis if execution else None)
+        bound(root, req, publication=result, execution=execution)
     if action == 'inspect-stage':
         require(mode == 'execute', 'Expected an executable delivery')
         origin = work_refs.asset_role(record['work_release'])

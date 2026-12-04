@@ -40,6 +40,8 @@ class Checkpoint:
                 continue  # Only other jobs may have been rerun.
             worker, = workers
             require(worker['run_id'] == run and worker['head_sha'] == (self.execution.invocation['execution'] if self.execution else self.req['main']), 'Foreign prior worker')
+            if self.execution:
+                require(worker['run_attempt'] == attempt, 'Different checkpoint worker attempt')
             steps = {s['name']: s for s in worker['steps']}
             require(UPLOAD_STEP in steps and PAUSE_STEP in steps, 'Incomplete timeout steps of prior worker')
             upload = steps[UPLOAD_STEP]

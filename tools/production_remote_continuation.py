@@ -382,8 +382,7 @@ def main():
                 inv = dict(repository_id=reader.REPOSITORIES[publisher.REPO], execution=main, ref=ref, commit=trigger['head_sha'],
                            trigger=trigger['id'], trigger_attempt=trigger['run_attempt'], worker=int(os.environ['GITHUB_RUN_ID']),
                            worker_attempt=int(os.environ['GITHUB_RUN_ATTEMPT']))
-                execution = remote.WorkerExecution(root, req, inv)
-                execution.check = execution.check_published
+                execution = remote.WorkerExecution(root, req, inv, acknowledged=True)
             run_id = int(os.environ['GITHUB_RUN_ID'])
             attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
             ctx, data = collect(publisher.api, publisher.REPO, main, job, run_id, attempt,

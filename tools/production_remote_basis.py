@@ -160,7 +160,9 @@ class History:
                     self.read(oid, current.INDEX, 8 * current.LIMIT))['entries']}
             left, right = index(before), index(after)
             for path in left.keys() ^ right.keys():
-                require(path in paths and path == current.path((left.get(path) or right[path])['puzzle_id']),
+                require(path in paths and (self.member(before, path) is None) == (path not in left)
+                        and (self.member(after, path) is None) == (path not in right)
+                        and path == current.path((left.get(path) or right[path])['puzzle_id']),
                         'Unbound authoring index edit: ' + path)
             require(left.keys() != right.keys(), 'Unexplained authoring index change')
             paths.remove(current.INDEX)
@@ -174,6 +176,12 @@ class History:
                     require(record['puzzle_id'] == match[1], 'Foreign authoring record at ' + path)
             classes.add('foreign-authoring')
         return classes
+
+    def check_product_parent(self, req, parent, basis):
+        protected = self.request_paths(req)
+        for oid in self.introduced(parent, basis):
+            _, parents = self.commit(oid)
+            self.classify(parents[0], oid, req, protected)
 
     def request_paths(self, req):
         raw = self.read(req['expected'], current.path(req['job']), current.LIMIT)

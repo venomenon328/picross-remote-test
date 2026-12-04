@@ -12,7 +12,8 @@ TEST_JOB = 'pz-remote-t02'
 
 
 def fixture_job(job):
-    return job in (TEST_JOB, 'pz-recovery-t02-a', 'pz-recovery-t02-b', 'pz-final-t02-a', 'pz-final-t02-b')
+    return job in (TEST_JOB, 'pz-reliability-b-t02', 'pz-recovery-t02-a', 'pz-recovery-t02-b',
+                   'pz-final-t02-a', 'pz-final-t02-b')
 
 
 FIXTURE = not getattr(sys, 'frozen', False) and (os.environ.get('PICROSS_PW_REMOTE_TEST') == '1' or

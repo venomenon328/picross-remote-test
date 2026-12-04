@@ -189,8 +189,11 @@ def verified_parent(req, product, execution):
     _, parents = execution.history.commit(product)
     require(len(parents) == 1, 'Expected one product integration parent')
     parent, = parents
-    execution.history.introduced(req['main'], parent)
-    execution.history.introduced(parent, execution.basis)
+    if req['operation'] in ('status', 'inspect-product'):
+        execution.history.check_product_parent(req, parent, execution.basis)
+    else:
+        execution.history.introduced(req['main'], parent)
+        execution.history.introduced(parent, execution.basis)
     return parent
 
 
@@ -205,7 +208,7 @@ def preflight(root, req, auth, *, publication_snapshot=None, execution=None):
         return result
     if op in delivery.READS:
         from .production_remote_inspect import bound
-        bound(root, req, basis=basis)
+        bound(root, req, execution=execution)
         return {'request': digest(req), 'work_head': expected, 'main': basis, 'operation': op}
     require(git.remote_head(root, 'refs/heads/main') == basis, 'Stale main or tool binding')
     operation = 'retire' if op == 'retire' else 'resume' if op == 'status' else 'publish'
@@ -609,15 +612,17 @@ def envelope(req, mode):
 def submit(root, req, mode):
     name, message = envelope(req, mode)
     ref = 'refs/heads/' + name
-    require(git.remote_head(root, 'refs/heads/main') == req['main'], 'Request main changed')
     existing = git.remote_head(root, ref)
     if existing is None:
+        require(git.remote_head(root, 'refs/heads/main') == req['main'], 'Request main changed')
         tree = ws.git(root, 'rev-parse', req['main'] + '^{tree}')
         candidate = git.git(root, 'commit-tree', tree, '-p', req['main'], data=message.encode()).decode().strip()
         git.publish(root, name, candidate, None)
     else:
         candidate = existing
-    verify_request(root, name, candidate, req['main'])
+    value, _ = historical_request(ref, candidate)
+    require(value == {'mode': mode, 'request': req} and git.remote_head(root, ref) == candidate,
+            'Different published request or ref')
     return {'status': 'submitted', 'ref': name, 'commit': candidate, 'request': digest(req),
             'next': 'Read request-status with the full ref and commit.'}
 
@@ -649,21 +654,20 @@ def historical_request(ref, source, *, get=None):
 
 class WorkerExecution:
     """One trusted workflow attempt. A check can advance the phase basis, never its tools or owner."""
-    def __init__(self, root, req, invocation):
+    def __init__(self, root, req, invocation, *, acknowledged=False):
         from .production_remote_basis import History
         self.root, self.req, self.invocation = root, req, invocation
         self.history = History(pw.api)
+        self.acknowledged = acknowledged
         self.basis = None
         self.classes = []
 
     def check(self):
         inv = self.invocation
-        if git.remote_head(self.root, inv['ref']) != inv['commit']:
+        if self.acknowledged:
+            require(git.remote_head(self.root, inv['ref']) is None, 'Expected acknowledged publication')
+        elif git.remote_head(self.root, inv['ref']) != inv['commit']:
             raise RequestBlocked('request_changed', 'Request withdrawn or replaced')
-        return self.check_basis()
-
-    def check_published(self):
-        require(git.remote_head(self.root, self.invocation['ref']) is None, 'Expected acknowledged publication')
         return self.check_basis()
 
     def check_basis(self):
@@ -820,7 +824,7 @@ def main():
                             return
                         reading = req['operation'] in delivery.READS
                         if reading:
-                            _, record, _ = inspect.bound(root, req, basis=execution.basis)
+                            _, record, _ = inspect.bound(root, req, execution=execution)
                         result = {'route': 'read' if reading else 'write', 'mode': mode}
                         if reading and mode == 'execute':
                             result['artifact'] = delivery.artifact_name(inspect.github_context(req, source))

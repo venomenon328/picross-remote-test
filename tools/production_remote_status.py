@@ -435,16 +435,26 @@ def confirm_delivery_sources(get, req, report, worker):
     if req['operation'] == 'inspect-product':
         product = req['product']
         row = commit_row(get, product)
+        parent = req['main']
+        if worker.get('phases'):
+            from .production_remote_basis import History
+            require(report['compatibility']['state'] == 'compatible' and len(row['parents']) == 1,
+                    'Product basis or generation changed')
+            parent = row['parents'][0]['sha']
+            History(get).check_product_parent(req, parent, report['main'])
         work_row = commit_row(get, work)
         require(len(work_row['parents']) == 1 and record['state'] == 'registered'
                 and record['integration']['commit'] == product
-                and reader.owner(row, product, req['main']) ==
+                and reader.owner(row, product, parent) ==
                 reader.owner(work_row, work, work_row['parents'][0]['sha'])
                 and ref_head(get, 'refs/heads/' + reader.product_branch(job)) == product,
                 'Different product or work owner')
         reader.associated(req, get('pulls/' + str(req['pr'])), product,
-                          reader.product_origin(row, job)[1], repository_id=delivery.REPOSITORIES[pw.REPO])
-    basis = report['main'] if worker.get('phases') and report['compatibility']['state'] == 'compatible' else req['main']
+                          reader.product_origin(row, job)[1], repository_id=delivery.REPOSITORIES[pw.REPO],
+                          basis=report['main'] if worker.get('phases') else None)
+    if worker.get('phases'):
+        require(report['compatibility']['state'] == 'compatible', 'Current Main conflicts with the execution')
+    basis = report['main'] if worker.get('phases') else req['main']
     require((worker.get('phases') or req['main'] == worker['head']) and ref_head(get, 'refs/heads/main') == basis
             and ref_head(get, 'refs/heads/content/pw/' + job) == work
             and ref_head(get, report['request_ref']['ref']) is None, 'Stale main, work or acknowledgment')
@@ -476,7 +486,7 @@ def progress(found, report, get, req, commit, mode):
     failed = request_failure(worker, report) if worker['status'] == 'completed' else None
     if report['validation']['state'] != 'valid':
         return 'blocked_before_computation' if failed == 'blocked_before_computation' else 'invalid_input'
-    worker['phases'], report['compatibility'] = checked_phases(get, req, worker, report['main'])
+    worker['phases'], report['compatibility'] = checked_phases(get, req, worker, report.get('main'))
     try:
         report['delivery'] = delivery_status(get, req, commit, mode, worker, worker['invocation'], report['publication'])
     except (ValueError, KeyError, TypeError, OSError) as exc:

@@ -15,8 +15,8 @@ import zlib
 import pyexpat
 import decimal
 from .release import release, version_tuple
-from .payload import (PRODUCTION, audit_analysis, bound_input, fingerprint, git as git_bytes,
-                      pw_method_files, verify_pw_method_resources)
+from .payload import (PRODUCTION, PW_IMAGE_SOURCES, PW_WRITER_MODULES, audit_analysis, bound_input, fingerprint, git as git_bytes,
+                      pw_method_files, verify_pw_reader_resources)
 from .update_verifier import production_trust
 
 from tools.app_products import PG, PW, PE
@@ -31,19 +31,26 @@ FROZEN_EXCLUDES = ('tools.puzzle_production.za1_fixtures', 'tests')
 # PyInstaller even when the installed readers never call them. Keep the Git
 # worktree/remote publication chain outside both desktop applications.
 PRODUCTION_WRITER_EXCLUDES = (
-    'tools.production_git_workspace', 'tools.production_worktree_publish',
+    'tools.production_git_workspace', 'tools.production_worktree_publish', 'tools.production_worktree_resume',
     'tools.publish_git', 'tools.work_publish', 'tools.production_remote',
-    'tools.production_remote_pr', 'tools.production_remote_steps',
+    'tools.production_remote_pr', 'tools.production_remote_steps', 'tools.production_final_prepare',
+    'tools.production_remote_basis',
 )
 
 
 def frozen_excludes(app):
-    return FROZEN_EXCLUDES + (PRODUCTION_WRITER_EXCLUDES if app in (PW, PE) else ())
+    if app == PW:
+        return FROZEN_EXCLUDES + ('work_ref_check', 'tools.work_ref_check', 'tools.production_remote_raster',
+                                  'tools.production_remote_view', 'tools.production_remote_checkpoint',
+                                  'tools.production_remote_inspect', 'tools.production_remote_status',
+                                  'tools.production_remote_derivation') + tuple(
+            name for name in PRODUCTION_WRITER_EXCLUDES if name not in PW_WRITER_MODULES)
+    return FROZEN_EXCLUDES + (PRODUCTION_WRITER_EXCLUDES if app == PE else ())
 
 
 def verify_no_production_writers(names, app):
     if app in (PW, PE):
-        leaked = sorted(set(names) & set(PRODUCTION_WRITER_EXCLUDES))
+        leaked = sorted(set(names) & set(frozen_excludes(app)))
         if leaked:
             raise RuntimeError('Frozen-Payload enthält Produktionswriter: ' + ', '.join(leaked))
 
@@ -127,9 +134,9 @@ def build(destination, *, version=None, app=PW):
     if app in (PW, PE):
         extra_args += ["--collect-all", "resvg_py"]
     if app == PW:
-        methods = pw_method_files(lambda name: git_bytes(ROOT, 'show', f'{commit}:{name}'))
+        reader_sources = PW_IMAGE_SOURCES | pw_method_files(lambda name: git_bytes(ROOT, 'show', f'{commit}:{name}'))
         expected = {row['file']: row for row in inputs['files']}
-        for name in sorted(methods):
+        for name in sorted(reader_sources):
             resources[name] = bound_input(ROOT / name, expected[name])
             extra_args += ['--add-data', str(ROOT / name) + ':' + PRODUCTION.rstrip('/')]
     if app == PE:
@@ -205,11 +212,11 @@ def build(destination, *, version=None, app=PW):
     image = destination / 'dist' / app.executable
     verify_update_payload(image, work / 'pyinstaller' / app.executable / 'PYZ-00.pyz', audit, app=app)
     if app == PW:
-        if not methods <= set(audit['repository_inputs']):
-            raise RuntimeError('PW method sources missing in actual PyInstaller Analysis')
+        if not reader_sources <= set(audit['repository_inputs']):
+            raise RuntimeError('PW reader sources missing in actual PyInstaller Analysis')
         files = {PRODUCTION + member.name: member
                  for member in (image / '_internal' / PRODUCTION).iterdir() if member.is_file()}
-        audit['method_resources'] = verify_pw_method_resources(inputs, resources, files)
+        audit.update(verify_pw_reader_resources(inputs, resources, files))
     audit_name = 'frozen-audit.json' if app == PG else 'input-audit.json'
     (destination / audit_name).write_text(json.dumps(audit, indent=2) + '\n', encoding='utf-8')
     instructions = {PW: PACKAGE / 'START-WINDOWS.txt', PE: package / 'README.md', PG: package / 'START.txt'}
@@ -273,6 +280,9 @@ def verify_update_payload(image, pyz, audit, *, app=PW):
     if app in (PW, PE, PG):
         required |= {'tools.production_workspace.update_client', 'tools.production_workspace.update_storage',
                      'tools.production_workspace.update_windows', 'tools.production_workspace.app_updates'}
+    if app == PW:
+        required |= PW_WRITER_MODULES | {'tools.production_workspace.final', 'tools.production_workspace.final_writer', 'tools.production_workspace.final_pr', 'tools.production_workspace.inbox', 'tools.production_workspace.inbox_writer',
+                                         'tools.production_workspace.inbox_files', 'tools.production_workspace.inbox_contract'}
     if app == PE:
         required |= {'tools.puzzle_editor.app_updates', 'tools.puzzle_editor.server', 'tools.puzzle_editor.worker', 'tools.puzzle_editor.desktop',
                      'tools.puzzle_production.editor_change', 'tools.puzzle_production.current_content',

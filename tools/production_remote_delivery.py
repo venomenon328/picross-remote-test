@@ -462,7 +462,12 @@ def original_binding(data):
         fresh['asset-' + str(asset['id'])] = shared.canonical(asset)
     if product:
         head = req['product']
-        owner = shared.owner(data['product_commit'], head, main)
+        phase = ctx.get('execution_binding')
+        require(len(data['product_commit']['parents']) == 1, 'Expected one product parent')
+        parent = data['product_commit']['parents'][0]['sha'] if phase else main
+        owner = shared.owner(data['product_commit'], head, parent)
+        if phase:
+            fresh['product-parent'] = parent
         parents = data['input_commit']['parents']
         require(record['state'] == 'registered' and record['integration']['commit'] == head and len(parents) == 1
                 and shared.owner(data['input_commit'], work, parents[0]['sha']) == owner,
@@ -470,7 +475,8 @@ def original_binding(data):
         if data['product_commit']['message'].startswith('Recover '):
             require(data['input_commit']['message'] == data['product_commit']['message'], 'Different recovery origin')
             _, owner = shared.product_origin(data['product_commit'], job)
-        pr = shared.associated(req, data['pr'], head, owner, repository_id=ctx['repository_id'])
+        pr = shared.associated(req, data['pr'], head, owner, repository_id=ctx['repository_id'],
+                               basis=phase['basis'] if phase else None)
         fresh.update(product=head, pr=shared.canonical(pr))
     return req, raw, result, ctx, fresh
 
@@ -485,6 +491,10 @@ def verify_originals(archive, artifact, collection, *, tools, pins, observations
     require(state == (('in_progress', None) if staging else ('completed', 'success')), 'Unconfirmed collection')
     if 'execution_binding' in ctx:
         observed_main = dict(observations).get('main') if observations else ctx['execution_binding']['basis']
+        if 'pr' in fresh:
+            pr = shared.parse(fresh['pr'])
+            pr['base']['sha'] = observed_main
+            fresh['pr'] = shared.canonical(pr)
         fresh.update(main=observed_main, compatibility=shared.fresh_execution(ctx['execution_binding'], observed_main))
     if observations is not None:
         shared.confirm_fresh({'expected_fresh': fresh}, observations)
