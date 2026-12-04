@@ -614,6 +614,15 @@ def connector_workflow(req, result, request_sha, evidence, repository_id, *, col
             'Different Step 5 publication result')
     return checked['package_ci']
 
+class CIIncomplete(ValueError):
+    """A successful, independently bound attempt still lacks visible evidence."""
+
+    def __init__(self, result, missing):
+        super().__init__('Missing bound CI ' + missing)
+        self.binding = {key: result[key] for key in ('pr', 'head', 'base', 'test_merge', 'run', 'attempt')}
+        self.missing = missing
+
+
 def gate(req, pr, run=None, jobs=(), *, merge_commit=None, strict=False, basis=None):
     basis = basis or req['main']
     head = pr['head']['sha']
@@ -629,15 +638,35 @@ def gate(req, pr, run=None, jobs=(), *, merge_commit=None, strict=False, basis=N
                   run_url=f'https://github.com/{req["repository"]}/actions/runs/{run["id"]}')
     if run['status'] in ('action_required', 'waiting', 'requested') or run['conclusion'] == 'action_required':
         return {**result, 'status': 'approval-or-start-pending', 'next': 'Inspect Actions approval and the PR trigger identity.'}
-    if run['status'] != 'completed' or not SHA.fullmatch(merge or ''):
+    if run['status'] != 'completed':
+        return {**result, 'status': 'pending'}
+    if not strict and not SHA.fullmatch(merge or ''):
         return {**result, 'status': 'pending'}
     if strict:
-        if merge_commit is None or pr.get('mergeable') is not True:
-            return {**result, 'status': 'pending'}
-        commit_parents(merge_commit, merge, [basis, head])
+        require(merge is None or isinstance(merge, str) and SHA.fullmatch(merge), 'Invalid test merge')
+        if merge_commit is not None:
+            require(merge is not None, 'Invalid test merge')
+            commit_parents(merge_commit, merge, [basis, head])
     require(all(j['run_id'] == run['id'] and j['head_sha'] == head
                 and (not strict or j['run_attempt'] == run['run_attempt'] and j['status'] == 'completed')
                 for j in jobs), 'Incomplete or foreign CI jobs')
+    if strict and run['conclusion'] != 'success':
+        return {**result, 'status': 'checks-incomplete', 'next': 'Inspect the unsuccessful Package CI run.'}
+    if strict:
+        calculating = pr.get('mergeable', False) is None and 'merge_commit_sha' in pr
+        require(merge_commit is not None or calculating, 'Missing current test merge original')
+        expected_jobs = {'docs', 'verify (source)', 'ci-required', 'review-attachment'}
+        names = [j['name'] for j in jobs]
+        require(len(names) == len(set(names)) and set(names) <= expected_jobs,
+                'Unexpected or duplicate CI job')
+        if set(names) < expected_jobs:
+            require(all(j['conclusion'] == ('skipped' if j['name'] == 'review-attachment' else 'success')
+                        for j in jobs), 'Unsuccessful bound CI job')
+            # Contradictory checkout evidence must stop even if another job is absent.
+            docs = next((j for j in jobs if j['name'] == 'docs'), None)
+            if docs and not missing_checkout(docs):
+                checkout_step(docs, pr['number'], head, basis, merge, strict)
+            raise CIIncomplete(result, 'test merge' if merge_commit is None else 'jobs')
     attachment = [j for j in jobs if j['name'] == 'review-attachment']
     require(len(attachment) <= 1 and (not strict or len(attachment) == 1)
             and all(j['conclusion'] == 'skipped' for j in attachment),
@@ -649,12 +678,43 @@ def gate(req, pr, run=None, jobs=(), *, merge_commit=None, strict=False, basis=N
             value != 'success' for value in result['checks'].values()):
         return {**result, 'status': 'checks-incomplete', 'next': 'Inspect the missing or unsuccessful Package CI jobs.'}
     docs = next(j for j in rows if j['name'] == 'docs')
-    step = f'PR {pr["number"]} / {head} / {basis} / {merge}'
-    require(sum(s['name'] == step for s in docs['steps']) == 1
+    if strict and missing_checkout(docs):
+        raise CIIncomplete(result, 'test merge' if merge_commit is None else 'steps')
+    checkout_step(docs, pr['number'], head, basis, merge, strict)
+    if strict and merge_commit is None:
+        raise CIIncomplete(result, 'test merge')
+    if strict and pr.get('mergeable') is not True:
+        raise CIIncomplete(result, 'mergeability')
+    return {**result, 'status': 'checks-passed', 'next': 'Review the complete product diff and actual merge authorization.'}
+
+
+def missing_checkout(docs):
+    steps = docs.get('steps')
+    if steps is None or steps == []:
+        return True
+    # Only the successful, known setup prefix is evidence of a partial list.
+    # An unexpected checkout, failure, or unrelated non-empty list stays a hard stop.
+    names = [s['name'] for s in steps]
+    return (names in (['Set up job'], ['Set up job', 'Start soft CI clock'])
+            and all(s['status'] == 'completed' and s['conclusion'] == 'success' for s in steps))
+
+
+def checkout_step(docs, number, head, base, merge, strict):
+    prefix = f'PR {number} / {head} / {base} / '
+    if strict and merge is None:
+        # Check the visible checkout for contradictions while GitHub computes the
+        # independent SHA. This path can only wait, never confirm the checkout.
+        candidates = [s['name'] for s in docs['steps'] if s['name'].startswith(prefix)]
+        require(len(candidates) == 1 and SHA.fullmatch(candidates[0][len(prefix):]),
+                'Package CI did not check this PR, head, basis and test merge')
+        step = candidates[0]
+    else:
+        step = prefix + str(merge)
+    require((not strict or all(not s['name'].startswith('PR ') or s['name'] == step for s in docs['steps']))
+            and sum(s['name'] == step for s in docs['steps']) == 1
             and any(s['name'] == step and s['conclusion'] == 'success'
                     and (not strict or s['status'] == 'completed') for s in docs['steps']),
             'Package CI did not check this PR, head, basis and test merge')
-    return {**result, 'status': 'checks-passed', 'next': 'Review the complete product diff and actual merge authorization.'}
 
 
 class CIChanged(ValueError):
@@ -686,6 +746,9 @@ def ci_status(req, pr, evidence, repository_id, *, workflow_id=None, basis=None)
         require(any(row['id'] == r['id'] and row['run_number'] == r['run_number'] for r in runs),
                 'Foreign CI run')
         require(all(p['number'] == pr['number'] for p in row['pull_requests']), 'Foreign PR in CI run')
+    require(attempt['id'] == current['id'] == selected['id'] and
+            attempt['run_attempt'] == selected['run_attempt'] and current['run_attempt'] >= selected['run_attempt'],
+            'Changed CI run or attempt: foreign specific run or attempt')
     if any(row[k] != selected[k] for row in (current, attempt) for k in keys):
         raise CIChanged('Changed CI run or attempt; refresh the original reads')
     if attempt['status'] != 'completed' or attempt['conclusion'] == 'action_required':

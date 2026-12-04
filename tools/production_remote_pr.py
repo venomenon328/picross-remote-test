@@ -52,10 +52,12 @@ def create_bound(root, req, work, product, owner, binding, *, basis=None):
         return product_pr(req, product, owner, create=True, basis=basis)
 
 
-def ci_status(req, pr, workflow_id, *, recovered=False, basis=None):
+def ci_status(req, pr, workflow_id, *, recovered=False, validate=None, basis=None):
     if recovered or basis:
         from .production_remote_continuation import ci_originals
         evidence = ci_originals(pw.api, req['job'], pr, workflow_id)
+        if validate is not None:
+            validate(evidence)
         return reader.ci_status(req, pr, evidence, reader.REPOSITORIES[pw.REPO], workflow_id=workflow_id, basis=basis)
     if pr.get('mergeable') is False or pr.get('mergeable_state') == 'dirty':
         return reader.gate(req, pr)

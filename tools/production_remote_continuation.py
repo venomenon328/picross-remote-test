@@ -185,7 +185,15 @@ def ci_originals(api, job, pr, workflow_id):
         evidence['jobs'] = paged(api, attempt_path + '/jobs', 'jobs')
         merge = pr.get('merge_commit_sha')
         if reader.SHA.fullmatch(merge or ''):
-            evidence['test_merge'] = api('git/commits/' + merge)
+            try:
+                commit = api('git/commits/' + merge)
+            except github_rest.Failure as exc:
+                # A 404 alone cannot establish that GitHub is computing the merge.
+                if exc.status != 404 or pr.get('mergeable', False) is not None:
+                    raise
+            else:
+                require(isinstance(commit, dict), 'Missing current test merge original')
+                evidence['test_merge'] = commit
     return evidence
 
 
