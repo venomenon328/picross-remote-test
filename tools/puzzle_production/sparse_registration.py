@@ -1,5 +1,5 @@
 """Bind sparse registration reads to the complete Git namespace, including the index."""
-import subprocess
+from tools.production_workspace import processes
 
 from .authoring_package import require
 from . import catalog_io as io
@@ -11,7 +11,7 @@ class TrackedPaths:
         self.names = None
         if not (root / '.git').exists():
             return
-        result = subprocess.run(['git', '-C', str(root), 'config', '--bool', '--get', 'core.sparseCheckout'],
+        result = processes.run(['git', '-C', str(root), 'config', '--bool', '--get', 'core.sparseCheckout'],
                                 capture_output=True, check=False)
         require(result.returncode in (0, 1), 'Cannot determine sparse checkout configuration')
         if result.stdout.strip() != b'true':
@@ -19,6 +19,11 @@ class TrackedPaths:
         self.index = io.external(self.git('rev-parse', '--path-format=absolute', '--git-path', 'index').decode().strip())
         self.head = self.git('rev-parse', 'HEAD').strip().decode('ascii')
         self.stamp = self.signature()
+        self.hidden_records = set()
+        for entry in self.git('ls-files','-t','-z','--','content/puzzles').split(b'\0')[:-1]:
+            status,name = entry.split(b' ',1)
+            if status == b'S':
+                self.hidden_records.add(name.decode('utf8'))
         self.names = {}
         tree = {}
         for row in self.git('ls-tree', '-r', '-z', self.head).split(b'\0')[:-1]:
@@ -41,7 +46,7 @@ class TrackedPaths:
         self.recheck()
 
     def git(self, *args):
-        return subprocess.check_output(['git', '--no-replace-objects', '-C', str(self.root), *args])
+        return processes.check_output(['git', '--no-replace-objects', '-C', str(self.root), *args])
 
     def signature(self):
         stat = self.index.stat()
